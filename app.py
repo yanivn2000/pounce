@@ -93,7 +93,8 @@ from db.storage_fees import (
 from db.returns import (
     import_returns_csv, get_return_rate_report, get_returns_date_range,
     get_return_country_breakdown, get_available_countries, clear_all_returns,
-    get_upload_meta, COUNTRY_FLAG, MARKETPLACE_TO_COUNTRY,
+    COUNTRY_FLAG, MARKETPLACE_TO_COUNTRY,
+    get_return_period_context, get_returns_coverage,
 )
 
 init_db()
@@ -3367,6 +3368,11 @@ div:has(#ship-list-nav-marker) ~ div button {
 if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
     st.markdown("# ↩️ Amazon FBA Returns")
 
+    # Result of the last import survives the st.rerun() that resets the uploader
+    _ret_msg = st.session_state.pop("ret_import_msg", None)
+    if _ret_msg:
+        st.success(_ret_msg)
+
     # ── Upload ────────────────────────────────────────────────────────────
     with st.expander("📤 Upload Returns CSV", expanded=False):
         st.markdown(
@@ -3408,22 +3414,32 @@ if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
                 try:
                     _ret_df = pd.read_csv(_ret_file, sep=None, engine="python",
                                           encoding_errors="replace")
-                    _ret_imported, _ret_warns = import_returns_csv(
+                    _ret_imported, _ret_warns, _ret_new = import_returns_csv(
                         _ret_df, _ret_upload_region,
                         report_from=str(_ret_rpt_from),
                         report_to=str(_ret_rpt_to),
                     )
                     if _ret_warns:
+                        # Shown now; the page stays put so the user can read them
                         st.warning(f"⚠️ {'; '.join(_ret_warns[:5])}")
-                    if _ret_imported:
-                        st.success(
-                            f"✅ Imported {_ret_imported} return records "
-                            f"({_ret_upload_region} · {_ret_rpt_from} → {_ret_rpt_to})."
-                        )
+                    if not _ret_imported:
+                        st.info("No return rows found in the file.")
                     else:
-                        st.info("No new records imported (all may be duplicates).")
-                    st.session_state["ret_upload_key"] = st.session_state.get("ret_upload_key", 0) + 1
-                    st.rerun()
+                        _ret_dup = _ret_imported - _ret_new
+                        _ret_done = (
+                            f"✅ Read {_ret_imported:,} return rows "
+                            f"({_ret_upload_region} · {_ret_rpt_from} → {_ret_rpt_to}): "
+                            f"**{_ret_new:,} new**"
+                            + (f", {_ret_dup:,} were already stored and were updated, "
+                               f"not added twice." if _ret_dup else ".")
+                        )
+                        st.session_state["ret_upload_key"] = st.session_state.get("ret_upload_key", 0) + 1
+                        if _ret_warns:
+                            # No rerun, so the warnings above stay on screen with the result
+                            st.success(_ret_done)
+                        else:
+                            st.session_state["ret_import_msg"] = _ret_done
+                            st.rerun()
                 except Exception as _re:
                     st.error(f"Import failed: {_re}")
 
@@ -3447,24 +3463,25 @@ if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
                     st.session_state.pop("ret_del_all_confirm", None)
                     st.rerun()
 
-    # ── Uploaded data coverage ────────────────────────────────────────────
-    _ret_meta = get_upload_meta()
-    if _ret_meta:
+    # ── Stored data coverage (what is in the database, not the last upload) ──
+    _ret_cov_all = get_returns_coverage()
+    if _ret_cov_all:
         _cov_parts = []
         for _rg in ("NA", "EU"):
-            _m = _ret_meta.get(_rg)
-            if _m and _m.get("report_from") and _m.get("report_to"):
+            _m = _ret_cov_all.get(_rg)
+            if _m and _m.get("first") and _m.get("last"):
                 _cov_parts.append(
-                    f"**{_rg}** {_m['report_from']} → {_m['report_to']}"
+                    f"**{_rg}** {_m['first']} → {_m['last']} ({_m['rows']:,} returns"
+                    + (f", last upload {_m['last_imported'][:10]}" if _m.get("last_imported") else "")
+                    + ")"
                 )
         if _cov_parts:
-            st.info("📅 Uploaded data covers: " + " &nbsp;|&nbsp; ".join(_cov_parts))
+            st.info("📅 Returns stored: " + " &nbsp;|&nbsp; ".join(_cov_parts))
 
     st.divider()
 
     # ── Filters ───────────────────────────────────────────────────────────
     _ret_min_date, _ret_max_date = get_returns_date_range()
-    _ret_avail_countries = get_available_countries()   # ["CA","DE","FR", ...]
 
     _ret_f1, _ret_f2, _ret_f3, _ret_f4, _ = st.columns([1.5, 2, 2, 2, 2])
     with _ret_f1:
@@ -3474,6 +3491,8 @@ if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
             key="ret_region_sel",
         )
     with _ret_f2:
+        _ret_avail_countries = get_available_countries(   # countries orders were sold in
+            _ret_region_filter if _ret_region_filter != "All" else None)
         _country_options = ["All"] + [
             f"{COUNTRY_FLAG.get(c, '')} {c}"
             for c in _ret_avail_countries
@@ -3502,13 +3521,17 @@ if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
     _ret_country_df = get_return_country_breakdown(str(_ret_start), str(_ret_end))
     if not _ret_country_df.empty:
         with st.expander("🌍 Returns by Country", expanded=False):
+            st.caption("Orders placed in the selected period, by the country they were sold in "
+                       "(all regions with returns uploaded). Returns are the returns of those orders.")
             st.dataframe(
                 _ret_country_df,
                 use_container_width=True,
                 hide_index=True,
                 column_config={
                     "Country":       st.column_config.TextColumn("Country",        width=90),
-                    "Total":         st.column_config.NumberColumn("Total",         width=70),
+                    "Units Sold":    st.column_config.NumberColumn("Units Sold",    format="%d", width=90),
+                    "Returns":       st.column_config.NumberColumn("Returns",       width=75),
+                    "Rate %":        st.column_config.NumberColumn("Rate %",        format="%.1f%%", width=75),
                     "🔴 Amazon":     st.column_config.NumberColumn("🔴 Amazon",     width=90),
                     "🟠 Mfg Defect": st.column_config.NumberColumn("🟠 Mfg Defect", width=110),
                     "⚪ Customer":   st.column_config.NumberColumn("⚪ Customer",    width=100),
@@ -3526,8 +3549,37 @@ if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
         end_date=str(_ret_end),
     )
 
+    # What the period numbers can and can't see
+    _ret_ctx = get_return_period_context(
+        region=_ret_region_filter if _ret_region_filter != "All" else None,
+        country=_ret_country,
+        start_date=str(_ret_start),
+        end_date=str(_ret_end),
+    )
+    _ret_missing = _ret_ctx["missing_regions"]
+
     if _ret_report.empty:
-        st.info("No returns data found for the selected filters. Upload a returns CSV to get started.")
+        if not _ret_ctx["returns_stored"]:
+            st.info("No returns uploaded yet. Upload a returns CSV to get started.")
+        else:
+            _ret_msgs = []
+            for _rg in _ret_missing:
+                _ret_msgs.append(f"No {_rg} returns uploaded yet — upload the {_rg} FBA Customer "
+                                 f"Returns report; {_rg} orders are left out until then.")
+            _ret_have = [_rg for _rg in _ret_ctx["coverage"] if _rg not in _ret_missing]
+            if _ret_have:
+                _ret_e = (f"No {' / '.join(_ret_have)} orders found for these filters placed "
+                          f"{_ret_start} → {_ret_end}."
+                          + (f" {' / '.join(_ret_have)} orders are uploaded through "
+                             f"{_ret_ctx['orders_to']}." if _ret_ctx["orders_to"] else ""))
+                if _ret_ctx["unmatched"]:
+                    _ret_e += (f" {_ret_ctx['unmatched']:,} returns received in this period belong to "
+                               "orders that aren't uploaded — upload the All Orders report that covers them.")
+                _ret_msgs.append(_ret_e)
+            elif not _ret_missing:
+                _ret_msgs.append("The selected Region and Country don't overlap — pick a country in "
+                                 "that region, or set Region to All.")
+            st.info("  \n".join(_ret_msgs))
     else:
         # Summary KPIs
         _ret_total_returned = int(_ret_report["Returns"].sum())
@@ -3538,11 +3590,58 @@ if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
         _ret_cust_cnt       = int(_ret_report["⚪ Customer"].sum())
 
         _rk1, _rk2, _rk3, _rk4, _rk5 = st.columns(5)
-        _rk1.metric("Total Returns",    f"{_ret_total_returned:,}")
-        _rk2.metric("Units Sold",        f"{_ret_total_sold:,}")
-        _rk3.metric("Overall Rate",      f"{_ret_overall_rate}%")
+        _rk1.metric("Units Sold",        f"{_ret_total_sold:,}",
+                    help=f"Units ordered {_ret_start} → {_ret_end} (order date), "
+                         "Amazon channels, cancelled lines excluded.")
+        _rk2.metric("Returned",          f"{_ret_total_returned:,}",
+                    help="Units from those orders that came back — whenever they were returned, "
+                         "even after the To date.")
+        _rk3.metric("Return Rate",       f"{_ret_overall_rate}%",
+                    help="Returned ÷ Units Sold, for the same orders.")
         _rk4.metric("🔴 Contact Amazon", f"{_ret_amazon_cnt:,}")
         _rk5.metric("🟠 Mfg Defects",   f"{_ret_defect_cnt:,}")
+
+        _ret_notes = [
+            f"Orders placed **{_ret_start} → {_ret_end}** and the returns of those same orders. "
+            f"By return date instead, {_ret_ctx['received_in_period']:,} returns were received "
+            "in this period — that count includes returns of orders placed earlier."
+        ]
+        for _rg in _ret_missing:
+            _ret_notes.append(
+                f"⚠️ No {_rg} returns uploaded — {_rg} orders are left out of these numbers.")
+        for _rg, (_rg_first, _rg_last) in _ret_ctx["coverage"].items():
+            if not _rg_first or not _rg_last:
+                continue
+            _rg_last_d = date.fromisoformat(_rg_last[:10])
+            if _ret_start < date.fromisoformat(_rg_first[:10]) - timedelta(days=7):
+                _ret_notes.append(
+                    f"⚠️ {_rg} returns start at {_rg_first} — orders placed before then are "
+                    "missing their earlier returns.")
+            if _ret_end > _rg_last_d:
+                _ret_notes.append(
+                    f"⚠️ {_rg} returns are uploaded only through {_rg_last} — later returns "
+                    "aren't counted yet.")
+            _rg_open = _rg_last_d - timedelta(days=30)
+            if _ret_end > _rg_open:
+                _ret_notes.append(
+                    f"⏳ {_rg}: orders placed after {_rg_open} (the last 30 days before the newest "
+                    "uploaded return) can still come back, so their rate may still rise.")
+        for _rg, _g0, _g1, _gn in _ret_ctx["gaps"]:
+            _ret_notes.append(
+                f"⚠️ No {_rg} returns at all from {_g0} to {_g1} ({_gn} days) — far fewer than usual, "
+                "so part of a returns report is probably missing. Re-upload that period; "
+                "overlapping rows are not duplicated.")
+        if _ret_ctx["orders_to"] and _ret_end > date.fromisoformat(_ret_ctx["orders_to"][:10]):
+            _ret_notes.append(
+                f"⚠️ Orders are uploaded only through {_ret_ctx['orders_to']} — later days have "
+                "no units sold yet.")
+        if _ret_ctx["unmatched"]:
+            _ret_un = _ret_ctx["unmatched"]
+            _ret_notes.append(
+                f"{_ret_un:,} return{'s' if _ret_un != 1 else ''} received in this period "
+                f"belong{'s' if _ret_un == 1 else ''} to orders that aren't in the uploaded "
+                "orders report, so they aren't counted above.")
+        st.caption("  \n".join(_ret_notes))
 
         st.divider()
 
