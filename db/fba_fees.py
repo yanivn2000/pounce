@@ -302,11 +302,19 @@ def get_pick_pack_anomalies() -> pd.DataFrame:
 
 
 def get_fx_rates() -> dict:
-    """Returns {marketplace: rate} (local units per 1 USD)."""
+    """Returns {marketplace: rate} (local units per 1 USD) at today's rate: the
+    latest ECB monthly average (db/fx.py), else the manual table for a currency
+    the ECB doesn't quote."""
+    from db.fx import Rates, MP_TO_CURRENCY
     conn = get_conn()
     rows = conn.execute("SELECT marketplace, rate FROM fx_rates").fetchall()
+    rates = Rates(conn)
     conn.close()
-    return {r["marketplace"]: r["rate"] for r in rows}
+    out = {}
+    for r in rows:
+        ccy = MP_TO_CURRENCY.get(r["marketplace"])
+        out[r["marketplace"]] = rates.local_per_usd(ccy) if ccy else r["rate"]
+    return out
 
 
 def get_fx_rates_df() -> pd.DataFrame:

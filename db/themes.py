@@ -12,14 +12,7 @@ Read-only; derives from orders + sellerboard_cogs + products_catalog.
 import datetime as _dt
 from .database import get_conn
 
-# Rough local-currency-per-USD (theme ranking only — exact FX not needed).
-_CCY_PER_USD = {
-    "USD": 1.0, "": 1.0, "CAD": 1.36, "GBP": 0.79, "EUR": 0.92,
-    "SEK": 10.5, "PLN": 4.0, "AED": 3.67, "SAR": 3.75, "MXN": 17.5,
-    "AUD": 1.53, "BRL": 5.8, "JPY": 150.0, "INR": 83.0,
-}
-def _to_usd(amount, ccy):
-    return float(amount or 0) / _CCY_PER_USD.get((ccy or "USD").upper(), 1.0)
+from .fx import Rates
 
 
 # Theme key → (display label, name keywords). Overlapping by design
@@ -201,19 +194,20 @@ def set_theme_skus(theme_id: int, asins: list) -> None:
 def _orders_by_asin(conn, start: str, end: str) -> dict:
     """{ASIN: {'units': int, 'revenue_usd': float}} for [start, end)."""
     rows = conn.execute("""
-        SELECT UPPER(asin) AS asin, currency,
+        SELECT UPPER(asin) AS asin, currency, substr(order_date,1,7) AS ym,
                SUM(quantity) AS units, SUM(item_price) AS revenue
         FROM orders
         WHERE substr(order_date,1,10) >= ? AND substr(order_date,1,10) < ?
           AND COALESCE(order_status,'') NOT IN ('Cancelled','Pending')
           AND asin IS NOT NULL AND asin != ''
-        GROUP BY UPPER(asin), currency
+        GROUP BY UPPER(asin), currency, ym
     """, (start, end)).fetchall()
+    rates = Rates(conn)   # ECB average of each order month (db/fx.py)
     out = {}
-    for asin, ccy, units, rev in rows:
+    for asin, ccy, ym, units, rev in rows:
         d = out.setdefault(asin, {"units": 0, "revenue_usd": 0.0})
         d["units"] += int(units or 0)
-        d["revenue_usd"] += _to_usd(rev, ccy)
+        d["revenue_usd"] += rates.to_usd(rev, ccy or "USD", ym)
     return out
 
 

@@ -6,10 +6,11 @@ Drop this file into any Python project (Flask, Streamlit, CLI).
 
 Exports:
   parse_amazon_transactions(filepath) -> list[dict]
+  plan_import(conn, transactions) -> dict      (what an import would do; no writes)
   insert_transactions(conn, transactions) -> dict
   init_amazon_tables(conn)
-  get_amazon_report(conn, year, marketplaces=None) -> dict
   render_amazon_upload_ui(conn)   [Streamlit only]
+  TAX_OWED_SQL / NET_EX_TAX_SQL   (Canadian GST/HST: owed to CRA, not income)
 """
 
 import hashlib
@@ -430,6 +431,11 @@ def parse_amazon_transactions(filepath: str, marketplace_hint: str = None) -> li
     col_gross    = find_col(df, "product_sales", "total_product_charges")
     col_sales_tax    = find_col(df, "product_sales_tax", "product sales tax")
     col_withheld_tax = find_col(df, "marketplace_withheld_tax", "marketplace withheld tax")
+    # The other tax-on-the-sale columns (English files; UK says "postage")
+    col_ship_tax     = find_col(df, "shipping_credits_tax", "postage_credits_tax")
+    col_wrap_tax     = find_col(df, "giftwrap_credits_tax", "gift_wrap_credits_tax")
+    col_promo_tax    = find_col(df, "promotional_rebates_tax")
+    col_reg_tax      = find_col(df, "tax_on_regulatory_fee")
     col_promos   = find_col(df, "promotional_rebates", "promotional rebates", "total_promotional_rebates")
     col_selling_fees = find_col(df, "selling_fees", "selling fees")
     col_fba_fees     = find_col(df, "fba_fees", "fba fees")
@@ -494,6 +500,20 @@ def parse_amazon_transactions(filepath: str, marketplace_hint: str = None) -> li
     df["_gross"]    = to_num(df[col_gross])      if col_gross      else 0.0
     df["_sales_tax"]     = to_num(df[col_sales_tax])     if col_sales_tax     else 0.0
     df["_withheld_tax"]  = to_num(df[col_withheld_tax])  if col_withheld_tax  else 0.0
+    # Tax the buyer paid on this row (product + shipping + gift wrap + promo +
+    # regulatory-fee tax), signed like the report. Stored as sales_tax; the part
+    # Amazon didn't withhold (sales_tax + withheld_tax) reached the seller in the
+    # row's total — for Canada that is the GST/HST owed to CRA (see TAX_OWED_SQL).
+    # None when the file lacks the product-tax or the withheld column: the pair is
+    # only meaningful together.
+    if col_sales_tax and col_withheld_tax:
+        _tax = df["_sales_tax"].copy()
+        for _c in (col_ship_tax, col_wrap_tax, col_promo_tax, col_reg_tax):
+            if _c:
+                _tax = _tax + to_num(df[_c])
+        df["_tax_collected"] = _tax.round(2)
+    else:
+        df["_tax_collected"] = None
     df["_promos"]   = to_num(df[col_promos])     if col_promos     else 0.0
     if col_selling_fees and col_fba_fees:
         df["_fees"] = to_num(df[col_selling_fees]) + to_num(df[col_fba_fees])
@@ -547,15 +567,29 @@ def parse_amazon_transactions(filepath: str, marketplace_hint: str = None) -> li
     vat_mask = df["_marketplace"].isin(EU_VAT_MARKETPLACES)
     df.loc[vat_mask, "_gross"] = df.loc[vat_mask, "_gross"] + df.loc[vat_mask, "_sales_tax"]
 
-    # Dedup hash
-    df["_hash_str"] = (df["_date_str"] + "|" + df["_type"] + "|" + df["_order"]
-                       + "|" + df["_net"].astype(str) + "|" + df["_marketplace"])
+    # Dedup hash. Identical rows can be genuine: an order's 4 qty-1 rows at the same
+    # second and price, or two SKUs of one order with the same total (Amazon prints
+    # one row per shipped unit/item). Until 2026-12 they shared a hash and all but
+    # the first were dropped (every US month 2025-01..2026-11 lost some). Now the k-th
+    # identical row in the file (k ≥ 2, in file order) hashes with "|#k" appended;
+    # the first keeps the original hash, so the 165k rows stored before the fix still
+    # match and re-uploading an old report adds only the rows it dropped. Don't
+    # change any other input of the hash (date string, type, order, net,
+    # marketplace): every stored row would stop matching and a re-upload would
+    # double-count.
+    _base = (df["_date_str"] + "|" + df["_type"] + "|" + df["_order"]
+             + "|" + df["_net"].astype(str) + "|" + df["_marketplace"])
+    df["_dup_k"] = _base.groupby(_base).cumcount() + 1
+    df["_hash_str"] = _base.where(df["_dup_k"] == 1, _base + "|#" + df["_dup_k"].astype(str))
     df["_hash"] = df["_hash_str"].apply(lambda s: hashlib.md5(s.encode()).hexdigest())
+    # the group's first-occurrence hash — tells a k ≥ 2 row the old importer dropped
+    # (its k = 1 sibling is stored) from one in a period never uploaded
+    df["_base_hash"] = _base.apply(lambda s: hashlib.md5(s.encode()).hexdigest())
 
     return df[[
         "_hash","_tx_date","_status","_type","_order","_product",
         "_gross","_promos","_fees","_other","_withheld_tax","_net","_month","_year",
-        "_marketplace","_currency"
+        "_marketplace","_currency","_tax_collected","_dup_k","_base_hash"
     ]].rename(columns={
         "_hash":         "tx_hash",     "_tx_date":     "tx_date",
         "_status":       "tx_status",   "_type":        "tx_type",
@@ -565,17 +599,59 @@ def parse_amazon_transactions(filepath: str, marketplace_hint: str = None) -> li
         "_withheld_tax": "withheld_tax","_net":         "net_total",
         "_month":        "month",       "_year":        "year",
         "_marketplace":  "marketplace", "_currency":    "currency",
+        "_tax_collected": "sales_tax",  "_dup_k":       "dup_k",
+        "_base_hash":    "base_hash",
     }).to_dict("records")
+
+
+# ── Sales tax that isn't income (Canada) ──────────────────────────────────────
+# Amazon.ca collects GST/HST + PST/QST/RST from the buyer, withholds the provincial
+# part (marketplace_withheld_tax) and pays the GST/HST out to a GST/HST-registered
+# seller inside the row's total — so a CA order's net_total includes money owed to
+# CRA (roughly 9% of CA gross; SellerBoard leaves it out of its payout).
+# Amazon Ads bills Canadian spend with 13% HST, stored in `other` on CA "Cost of
+# Advertising" rows (13.0% of the pre-tax amount on every row): a registered seller
+# claims it back as an input tax credit, so it isn't an ad cost either.
+#   TAX_OWED_SQL   per row: GST/HST that belongs to CRA (+, collected from buyers)
+#                  or comes back from it (−, paid on ads).
+#   NET_EX_TAX_SQL income = net_total − TAX_OWED_SQL. P&L screens use it; cash
+#                  screens keep net_total (the tax IS deposited) and show the owed
+#                  part beside it.
+# US / UK: Amazon withholds the whole tax (sales_tax + withheld_tax ≈ 0) — left out.
+# Single-table queries only (columns are unqualified).
+TAX_PASSTHROUGH_MPS = ("CA",)
+_AD_ROW_SQL = ("tx_type = 'Service Fee' "
+               "AND LOWER(COALESCE(product_details, '')) LIKE '%advertis%'")
+TAX_COLLECTED_SQL = ("(CASE WHEN marketplace = 'CA' AND sales_tax IS NOT NULL "
+                     f"AND NOT ({_AD_ROW_SQL}) "
+                     "THEN sales_tax + COALESCE(withheld_tax, 0) ELSE 0 END)")
+TAX_AD_ITC_SQL = (f"(CASE WHEN marketplace = 'CA' AND {_AD_ROW_SQL} "
+                  "THEN COALESCE(other, 0) ELSE 0 END)")
+TAX_OWED_SQL = f"({TAX_COLLECTED_SQL} + {TAX_AD_ITC_SQL})"
+NET_EX_TAX_SQL = f"(net_total - {TAX_OWED_SQL})"
 
 
 # ── DB init ────────────────────────────────────────────────────────────────────
 
-DEFAULT_FX = {
-    "USD": 1.0,   "CAD": 0.73,  "GBP": 1.27,  "EUR": 1.08,
-    "AUD": 0.65,  "JPY": 0.0067,"MXN": 0.058, "BRL": 0.20,
-    "SEK": 0.096, "PLN": 0.25,  "INR": 0.012, "CZK": 0.044,
-    "DKK": 0.145,
-}
+# Columns added after the table was first created (prod's table predates `id`)
+_TX_ADDED_COLUMNS = (("sales_tax", "REAL"),        # tax the buyer paid on the row; NULL = unknown
+                     ("sales_tax_src", "TEXT"))    # 'report' (from the file) | 'estimate'
+
+
+def ensure_tx_columns(conn, table: str = "amazon_transactions") -> None:
+    """Add the post-launch columns to `table` if it lacks them (cheap; idempotent)."""
+    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if not have:
+        return
+    for col, typ in _TX_ADDED_COLUMNS:
+        if col not in have:
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+            except Exception as e:      # a concurrent session added it first
+                if "duplicate column" not in str(e).lower():
+                    raise
+    conn.commit()
+
 
 def init_amazon_tables(conn):
     """Create amazon_transactions, monthly_fx_rates, and sellerboard_cogs tables if needed.
@@ -600,7 +676,9 @@ def init_amazon_tables(conn):
             month TEXT,
             year INTEGER,
             marketplace TEXT DEFAULT 'US',
-            currency TEXT DEFAULT 'USD'
+            currency TEXT DEFAULT 'USD',
+            sales_tax REAL,
+            sales_tax_src TEXT
         );
         CREATE TABLE IF NOT EXISTS monthly_fx_rates (
             currency TEXT NOT NULL,
@@ -617,6 +695,7 @@ def init_amazon_tables(conn):
         );
     """)
     conn.commit()
+    ensure_tx_columns(conn)
     _seed_sellerboard_cogs(conn)
 
 
@@ -721,6 +800,23 @@ _TWIN_COLS = ("tx_date, tx_type, COALESCE(product_details, ''), COALESCE(order_i
               "ROUND(net_total, 2)")
 
 
+def _archive_rows(conn, rowids: list) -> None:
+    """Copy rows (by rowid) to amazon_tx_removed so they can be restored. Named
+    columns, and the archive gains any column the live table has — a SELECT * copy
+    broke as soon as amazon_transactions got a column the archive lacked. Runs inside
+    the caller's transaction."""
+    conn.execute("CREATE TABLE IF NOT EXISTS amazon_tx_removed AS "
+                 "SELECT * FROM amazon_transactions WHERE 0")
+    live = [r[1] for r in conn.execute("PRAGMA table_info(amazon_transactions)")]
+    have = {r[1] for r in conn.execute("PRAGMA table_info(amazon_tx_removed)")}
+    for col in live:
+        if col not in have:
+            conn.execute(f"ALTER TABLE amazon_tx_removed ADD COLUMN {col}")
+    cols = ", ".join(live)
+    conn.executemany(f"INSERT INTO amazon_tx_removed ({cols}) SELECT {cols} "
+                     "FROM amazon_transactions WHERE rowid = ?", [(r,) for r in rowids])
+
+
 def remove_us_twin_copies(conn) -> dict:
     """Delete US-filed copies of rows that also exist under another marketplace
     (every non-zero US row of a twin group; stable — a second run finds nothing).
@@ -740,115 +836,217 @@ def remove_us_twin_copies(conn) -> dict:
     for _, tx_type, _ in doomed:
         by_type[tx_type] = by_type.get(tx_type, 0) + 1
     if doomed:
-        conn.execute("CREATE TABLE IF NOT EXISTS amazon_tx_removed AS "
-                     "SELECT * FROM amazon_transactions WHERE 0")
-        ids = [(rid,) for rid, _, _ in doomed]
+        ids = [rid for rid, _, _ in doomed]
         with conn:   # archive + delete commit together, or not at all
-            conn.executemany("INSERT INTO amazon_tx_removed SELECT * FROM amazon_transactions "
-                             "WHERE rowid = ?", ids)
-            conn.executemany("DELETE FROM amazon_transactions WHERE rowid = ?", ids)
+            _archive_rows(conn, ids)
+            conn.executemany("DELETE FROM amazon_transactions WHERE rowid = ?",
+                             [(i,) for i in ids])
     return {"deleted": len(doomed), "by_type": by_type,
             "net_as_usd": round(sum(float(net or 0) for _, _, net in doomed), 2)}
 
 
-def insert_transactions(conn, transactions: list) -> dict:
-    """
-    Insert parsed transactions, skip duplicates.
-    Returns {"inserted": int, "skipped": int, "total": int}
-    """
-    existing = {r[0] for r in conn.execute("SELECT tx_hash FROM amazon_transactions").fetchall()}
-    new_rows = [tx for tx in transactions if tx["tx_hash"] not in existing]
-    skipped  = len(transactions) - len(new_rows)
-    if new_rows:
-        conn.executemany("""
-            INSERT OR IGNORE INTO amazon_transactions
-            (tx_hash, tx_date, tx_status, tx_type, order_id, product_details,
-             gross_sales, promo_rebates, amazon_fees, other, withheld_tax, net_total,
-             month, year, marketplace, currency)
-            VALUES (:tx_hash,:tx_date,:tx_status,:tx_type,:order_id,:product_details,
-                    :gross_sales,:promo_rebates,:amazon_fees,:other,:withheld_tax,:net_total,
-                    :month,:year,:marketplace,:currency)
-        """, new_rows)
-        conn.commit()
-    return {"inserted": len(new_rows), "skipped": skipped, "total": len(transactions)}
+# Rows dated before this can be US-filed copies of a CA/UK/IE row: the importer filed
+# blank-marketplace rows as US until 2026-06-16, and whole marketplace-less files
+# until 2026-11-02. Anything dated later was imported by the fixed parser.
+_US_COPY_BEFORE = "2026-11-02"
 
 
-# ── Report aggregation ────────────────────────────────────────────────────────
+def _us_copies_of(conn, rows: list) -> list:
+    """rowids of stored US rows that are copies of the given non-US rows (same day,
+    type, description, order and non-zero amount — remove_us_twin_copies' rule),
+    limited to dates the old importer could have misfiled. Re-uploading an old
+    CA/UK/IE report brings back the right row; this finds the wrong one it replaces."""
+    keys = {(tx["tx_date"], tx["tx_type"] or "", tx["product_details"] or "",
+             tx["order_id"] or "", round(float(tx["net_total"] or 0), 2))
+            for tx in rows
+            if tx["marketplace"] != "US" and round(float(tx["net_total"] or 0), 2) != 0
+            and tx["tx_date"] < _US_COPY_BEFORE}
+    if not keys:
+        return []
+    days = sorted({k[0] for k in keys})
+    found = []
+    for i in range(0, len(days), 500):
+        chunk = days[i:i + 500]
+        for rid, d, t, pdt, o, n in conn.execute(
+                "SELECT rowid, tx_date, COALESCE(tx_type, ''), COALESCE(product_details, ''), "
+                "COALESCE(order_id, ''), ROUND(net_total, 2) FROM amazon_transactions "
+                f"WHERE marketplace = 'US' AND tx_date IN ({','.join('?' * len(chunk))})", chunk):
+            if (d, t, pdt, o, round(float(n or 0), 2)) in keys:
+                found.append(rid)
+    return found
 
-def get_amazon_report(conn, year: int, marketplaces: list = None) -> dict:
-    """
-    Build monthly Amazon P&L report.
-    Returns dict with keys:
-      years, all_marketplaces, active_months,
-      by_type (list of {tx_type, month, currency, net, gross, fees, promos, cnt}),
-      fees_by_month, withheld_by_month, estimated_payment_by_month (all in USD)
-    """
-    fx = {r["currency"]: r["rate_to_usd"]
-          for r in conn.execute("SELECT currency, rate_to_usd FROM fx_rates").fetchall()}
-    mfx = {(r["currency"], r["month"]): r["rate"]
-           for r in conn.execute(
-               "SELECT currency, month, rate FROM monthly_fx_rates WHERE year=?", (year,)
-           ).fetchall()}
 
-    def get_rate(currency, month):
-        return mfx.get((currency, month), fx.get(currency, 1.0))
+def _stored_state(conn) -> dict:
+    """{tx_hash: sales_tax_src} for every stored row ('' when the column is NULL)."""
+    return {h: (src or "") for h, src in conn.execute(
+        "SELECT tx_hash, CASE WHEN sales_tax IS NULL THEN '' "
+        "ELSE COALESCE(sales_tax_src, 'report') END FROM amazon_transactions")}
 
-    years   = [r[0] for r in conn.execute(
-        "SELECT DISTINCT year FROM amazon_transactions ORDER BY year DESC").fetchall()]
-    all_mps = [r[0] for r in conn.execute(
-        "SELECT DISTINCT marketplace FROM amazon_transactions WHERE marketplace IS NOT NULL ORDER BY marketplace"
-    ).fetchall()]
 
-    mp_filter = ""
-    mp_params = [year]
-    if marketplaces:
-        ph = ",".join("?" * len(marketplaces))
-        mp_filter = f" AND marketplace IN ({ph})"
-        mp_params = [year, *marketplaces]
+def _is_restored(tx: dict, state: dict) -> bool:
+    """A k ≥ 2 identical row whose first occurrence is already stored: the row the
+    pre-2026-12 importer dropped. (k ≥ 2 rows of a period never uploaded are just new.)"""
+    return int(tx.get("dup_k") or 1) > 1 and tx.get("base_hash") in state
 
-    type_rows = conn.execute(
-        f"SELECT tx_type, month, currency, "
-        f"SUM(net_total) as net, SUM(gross_sales) as gross, "
-        f"SUM(amazon_fees) as fees, SUM(promo_rebates) as promos, COUNT(*) as cnt "
-        f"FROM amazon_transactions "
-        f"WHERE year=? AND tx_type NOT IN ('Transfer','Debt'){mp_filter} "
-        f"GROUP BY tx_type, month, currency", mp_params
-    ).fetchall()
 
-    # Build estimated payment per month (USD)
-    est_pay = {m: 0.0 for m in MONTHS}
-    orders_gross = {m: 0.0 for m in MONTHS}
-    refunds = {m: 0.0 for m in MONTHS}
-    fees_total = {m: 0.0 for m in MONTHS}
-
-    for r in type_rows:
-        m, cur = r["month"], r["currency"]
-        if m not in MONTHS:
-            continue
-        rate = get_rate(cur, m)
-        net_usd = (r["net"] or 0.0) * rate
-        if r["tx_type"] == "Order":
-            orders_gross[m] += (r["gross"] or 0.0) * rate
-        if r["tx_type"] == "Refund":
-            refunds[m] += net_usd
-        est_pay[m] += net_usd
-        fees_total[m] += (r["fees"] or 0.0) * rate
-
-    active_months = sorted(
-        {r["month"] for r in type_rows if r["month"] in MONTHS},
-        key=lambda m: MONTHS.index(m)
-    )
-
+def plan_import(conn, transactions: list) -> dict:
+    """What insert_transactions would do with these parsed rows — no writes.
+      new            rows not stored yet
+      restored       of those, identical rows the pre-2026-12 importer dropped (k ≥ 2)
+      existing       rows already stored (skipped)
+      tax_fill       stored rows whose sales tax the file supplies (was missing or estimated)
+      in_period_new  new first-occurrence rows dated inside a period already imported
+                     for their marketplace — expected 0 when re-uploading a report;
+                     many would mean the hash no longer matches (double count)
+      in_period_net  {currency: net} of those
+      us_copies      stored US rows this file shows to be copies of its CA/UK/IE rows
+      date_from/to, marketplaces"""
+    state = _stored_state(conn)
+    new = [tx for tx in transactions if tx["tx_hash"] not in state]
+    restored = sum(1 for tx in new if _is_restored(tx, state))
+    tax_fill = sum(1 for tx in transactions
+                   if tx["tx_hash"] in state and tx.get("sales_tax") is not None
+                   and state[tx["tx_hash"]] in ("", "estimate"))
+    last = {mp: d for mp, d in conn.execute(
+        "SELECT marketplace, MAX(tx_date) FROM amazon_transactions GROUP BY marketplace")}
+    in_period = [tx for tx in new if int(tx.get("dup_k") or 1) == 1
+                 and last.get(tx["marketplace"]) and tx["tx_date"] <= last[tx["marketplace"]]]
+    in_period_net: dict = {}
+    for tx in in_period:
+        in_period_net[tx["currency"]] = in_period_net.get(tx["currency"], 0.0) + float(tx["net_total"] or 0)
+    dates = [tx["tx_date"] for tx in transactions]
     return {
-        "years":            years,
-        "all_marketplaces": all_mps,
-        "active_months":    active_months,
-        "by_type":          [dict(r) for r in type_rows],
-        "orders_gross_usd":       orders_gross,
-        "refunds_usd":            refunds,
-        "fees_usd":               fees_total,
-        "estimated_payment_usd":  est_pay,
+        "total": len(transactions), "new": len(new), "restored": restored,
+        "existing": len(transactions) - len(new), "tax_fill": tax_fill,
+        "in_period_new": len(in_period),
+        "in_period_net": {c: round(v, 2) for c, v in in_period_net.items()},
+        "us_copies": len(_us_copies_of(conn, new)),
+        "date_from": min(dates) if dates else None, "date_to": max(dates) if dates else None,
+        "marketplaces": sorted({tx["marketplace"] for tx in transactions}),
     }
+
+
+def estimate_ca_sales_tax(conn) -> dict:
+    """Fill sales_tax (sales_tax_src='estimate') on stored CA Order/Refund rows that
+    have none — rows imported before the column existed. The stored columns leave
+        residual = net_total − (gross + promos + fees + other + withheld)
+    = tax the buyer paid + shipping credits (+ small items). Shipping credits come
+    from the orders table (All Orders shipping_price per order, spread over the
+    order's Order rows by gross); a refund takes its order's tax share of the
+    residual; an order missing from the orders table takes its month's share.
+    Checked on Sep–Nov 2026 against orders.item_tax: +0.4% / +1.1% / +1.6% per month,
+    80–83% of orders within C$0.10. Re-uploading the report replaces the estimate
+    with the report's own tax columns. Idempotent (only rows with sales_tax NULL).
+    Returns {"rows", "by_year": {year: CAD estimated}, "matched_share"}."""
+    import pandas as pd
+    tx = pd.read_sql_query(
+        "SELECT rowid AS rid, tx_type, order_id, substr(tx_date, 1, 7) AS ym, year, "
+        "gross_sales, promo_rebates, amazon_fees, other, withheld_tax, net_total, sales_tax "
+        "FROM amazon_transactions WHERE marketplace = 'CA' AND tx_type IN ('Order', 'Refund')",
+        conn)
+    if tx.empty:
+        return {"rows": 0, "by_year": {}, "matched_share": None}
+    num = ["gross_sales", "promo_rebates", "amazon_fees", "other", "withheld_tax", "net_total"]
+    tx[num] = tx[num].fillna(0.0)
+    tx["resid"] = tx["net_total"] - (tx["gross_sales"] + tx["promo_rebates"] + tx["amazon_fees"]
+                                     + tx["other"] + tx["withheld_tax"])
+    ship = pd.read_sql_query(
+        "SELECT order_id, SUM(COALESCE(shipping_price, 0)) AS ship FROM orders "
+        "WHERE marketplace = 'amazon.ca' AND COALESCE(order_status, '') <> 'Cancelled' "
+        "GROUP BY order_id", conn)
+    ship_by = dict(zip(ship["order_id"], ship["ship"].astype(float)))
+
+    od = tx[tx["tx_type"] == "Order"].copy()
+    od["matched"] = od["order_id"].isin(ship_by)
+    g_tot = od.groupby("order_id")["gross_sales"].transform("sum")
+    n_rows = od.groupby("order_id")["gross_sales"].transform("size")
+    o_ship = od["order_id"].map(ship_by).fillna(0.0)
+    alloc = (o_ship * od["gross_sales"] / g_tot).where(g_tot > 0, o_ship / n_rows)
+    od["est"] = (od["resid"] - alloc).clip(lower=0.0)
+    od["est"] = od["est"].where(od["est"] <= od["resid"].clip(lower=0.0), od["resid"].clip(lower=0.0))
+
+    def _share(frame):
+        r = frame["resid"].sum()
+        return float(frame["est"].sum() / r) if r > 0 else None
+    m = od[od["matched"]]
+    glob = _share(m) or 0.0
+    by_ym = {ym: _share(g) for ym, g in m.groupby("ym")}
+    by_order = {o: _share(g) for o, g in m.groupby("order_id")}
+    month_share = lambda ym: by_ym.get(ym) if by_ym.get(ym) is not None else glob
+    um = ~od["matched"]
+    od.loc[um, "est"] = od.loc[um, "resid"].clip(lower=0.0) * od.loc[um, "ym"].map(month_share)
+
+    rf = tx[tx["tx_type"] == "Refund"].copy()
+    rf_share = [by_order.get(o) if by_order.get(o) is not None else month_share(ym)
+                for o, ym in zip(rf["order_id"], rf["ym"])]
+    rf["est"] = rf["resid"].clip(upper=0.0) * pd.Series(rf_share, index=rf.index).clip(0.0, 1.0)
+
+    out = pd.concat([od[["rid", "year", "est", "sales_tax"]], rf[["rid", "year", "est", "sales_tax"]]])
+    out = out[out["sales_tax"].isna()]
+    out["est"] = out["est"].round(2)
+    with conn:
+        conn.executemany(
+            "UPDATE amazon_transactions SET sales_tax = ?, sales_tax_src = 'estimate' "
+            "WHERE rowid = ? AND sales_tax IS NULL",
+            [(float(e), int(r)) for e, r in zip(out["est"], out["rid"])])
+    return {"rows": int(len(out)),
+            "by_year": {int(y): round(float(v), 2) for y, v in out.groupby("year")["est"].sum().items()},
+            "matched_share": round(float(od["matched"].mean()), 4) if len(od) else None}
+
+
+_INSERT_COLS = ("tx_hash", "tx_date", "tx_status", "tx_type", "order_id", "product_details",
+                "gross_sales", "promo_rebates", "amazon_fees", "other", "withheld_tax",
+                "net_total", "month", "year", "marketplace", "currency",
+                "sales_tax", "sales_tax_src")
+
+
+def insert_transactions(conn, transactions: list) -> dict:
+    """Store parsed rows, in one transaction:
+      • new rows are inserted (identical rows included — see the hash note in
+        parse_amazon_transactions);
+      • stored rows get the file's sales tax + withheld tax when theirs is missing or
+        was estimated (the hash leaves both columns out, so a re-upload can fill them);
+      • stored US rows that this file shows to be copies of its CA/UK/IE rows are
+        archived to amazon_tx_removed and deleted.
+    Returns {"inserted", "restored", "skipped", "tax_filled", "us_copies_removed",
+    "total"} — actual row counts."""
+    ensure_tx_columns(conn)
+    state = _stored_state(conn)
+    new_rows = []
+    for tx in transactions:
+        if tx["tx_hash"] in state:
+            continue
+        row = {c: tx.get(c) for c in _INSERT_COLS}
+        row["sales_tax_src"] = "report" if tx.get("sales_tax") is not None else None
+        new_rows.append(row)
+    fills = [(tx["sales_tax"], float(tx.get("withheld_tax") or 0), tx["tx_hash"])
+             for tx in transactions
+             if tx["tx_hash"] in state and tx.get("sales_tax") is not None
+             and state[tx["tx_hash"]] in ("", "estimate")]
+    restored = sum(1 for tx in transactions
+                   if tx["tx_hash"] not in state and _is_restored(tx, state))
+    copies = _us_copies_of(conn, new_rows)
+    with conn:
+        before = conn.total_changes
+        if new_rows:
+            conn.executemany(
+                f"INSERT OR IGNORE INTO amazon_transactions ({', '.join(_INSERT_COLS)}) "
+                f"VALUES ({', '.join(':' + c for c in _INSERT_COLS)})", new_rows)
+        inserted = conn.total_changes - before
+        before = conn.total_changes
+        if fills:
+            conn.executemany(
+                "UPDATE amazon_transactions SET sales_tax = ?, withheld_tax = ?, "
+                "sales_tax_src = 'report' WHERE tx_hash = ? "
+                "AND (sales_tax IS NULL OR sales_tax_src = 'estimate')", fills)
+        tax_filled = conn.total_changes - before
+        if copies:
+            _archive_rows(conn, copies)
+            conn.executemany("DELETE FROM amazon_transactions WHERE rowid = ?",
+                             [(r,) for r in copies])
+    return {"inserted": inserted, "restored": restored,
+            "skipped": len(transactions) - len(new_rows), "tax_filled": tax_filled,
+            "us_copies_removed": len(copies), "total": len(transactions)}
 
 
 # ── Streamlit UI helpers ───────────────────────────────────────────────────────
@@ -881,11 +1079,20 @@ def render_amazon_upload_ui(conn):
         help=_iso("נחוץ רק לקובץ שאף שורה בו לא מציינת שוק ושהמטבע שלו לא מכריע "
                   "(למשל קובץ EUR עם העברות ופרסום בלבד)."))
 
+    def _rtl(html):
+        st.markdown(f"<div dir='rtl' style='font-size:0.9rem;margin:0.2rem 0 0.5rem'>{html}</div>",
+                    unsafe_allow_html=True)
+
+    # Two steps: analyze (parse + plan, no writes) → confirm. The plan shows what the
+    # import will change, so a file that no longer matches the stored rows (which
+    # would double-count) is caught before anything is written.
     if uploaded:
-        if st.button("📥 ייבא עסקאות", key="btn_amazon_import"):
+        _sig = (uploaded.name, uploaded.size, mp_pick)
+        if st.button("🔍 נתח קובץ", key="btn_amazon_analyze"):
+            st.session_state.pop("_amz_pending", None)
             suffix = ".tsv" if uploaded.name.endswith(".tsv") else ".csv"
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(uploaded.read())
+                tmp.write(uploaded.getvalue())
                 tmp_path = tmp.name
             try:
                 with st.spinner("מנתח קובץ..."):
@@ -899,7 +1106,7 @@ def render_amazon_upload_ui(conn):
                         return
                     except MarketplaceNeeded:
                         st.error(_iso("❌ הקובץ לא מציין לאיזה שוק הוא שייך, והמטבע שלו לא מכריע. "
-                                      "בחרו את השוק ב„שוק הקובץ” וייבאו שוב."))
+                                      "בחרו את השוק ב„שוק הקובץ” ונתחו שוב."))
                         return
                     except Exception as _parse_err:
                         st.error(f"❌ שגיאה בניתוח הקובץ: {_parse_err}")
@@ -911,12 +1118,45 @@ def render_amazon_upload_ui(conn):
                 st.error(_iso("❌ לא נמצאו עסקאות — בדקו שזה דוח העסקאות מ-Reports Repository "
                               "(Date Range Report, CSV)."))
                 return
+            st.session_state["_amz_pending"] = {
+                "sig": _sig, "tx": transactions, "plan": plan_import(conn, transactions)}
 
-            result = insert_transactions(conn, transactions)
-            st.success(
-                f"✅ יובאו **{result['inserted']:,}** עסקאות חדשות "
-                f"(דולגו {result['skipped']:,} כפולות מתוך {result['total']:,})"
-            )
-
-            # Expose affected years so the caller can run their own sync logic
-            st.session_state["amazon_uploaded_years"] = {tx["year"] for tx in transactions}
+        pend = st.session_state.get("_amz_pending")
+        if pend and pend["sig"] == _sig:
+            pl = pend["plan"]
+            _d = lambda d: f"{d[8:10]}.{d[5:7]}.{d[:4]}" if d else "—"
+            lines = [
+                f"בקובץ <b>{pl['total']:,}</b> שורות "
+                f"(<bdi>{', '.join(pl['marketplaces'])}</bdi>, {_d(pl['date_from'])}–{_d(pl['date_to'])}).",
+                f"כבר במערכת: {pl['existing']:,}. חדשות: <b>{pl['new']:,}</b>"
+                + (f", מתוכן {pl['restored']:,} שורות זהות שהמערכת השמיטה בייבוא קודם "
+                   f"(למשל כמה יחידות של אותה הזמנה באותה שנייה ובאותו סכום)." if pl["restored"] else "."),
+            ]
+            if pl["tax_fill"]:
+                lines.append(f"מס המכירות יתעדכן מהקובץ ב-{pl['tax_fill']:,} שורות קיימות.")
+            if pl["us_copies"]:
+                lines.append(f"יימחקו {pl['us_copies']:,} עותקים שנרשמו בעבר בטעות כ-<bdi>US</bdi> "
+                             "(השורות הנכונות בקובץ הזה; העותקים נשמרים בארכיון).")
+            _rtl("<br>".join(lines))
+            if pl["in_period_new"]:
+                _net = ", ".join(f"{v:,.2f} {c}" for c, v in pl["in_period_net"].items())
+                st.warning(_iso(
+                    f"⚠️ {pl['in_period_new']:,} שורות חדשות בתאריכים שכבר יובאו (נטו {_net}). "
+                    "זה תקין אם הדוח הקודם לא כלל אותן. אם זה בדיוק אותו דוח שכבר הועלה, "
+                    "אל תאשרו: זה אומר שהשורות לא מזוהות כקיימות, והן ייספרו פעמיים."))
+            if pl["new"] or pl["tax_fill"] or pl["us_copies"]:
+                if st.button("📥 אשר ייבוא", key="btn_amazon_import", type="primary"):
+                    result = insert_transactions(conn, pend["tx"])
+                    st.session_state.pop("_amz_pending", None)
+                    msg = (f"✅ נוספו **{result['inserted']:,}** שורות"
+                           + (f" (מתוכן {result['restored']:,} שהושמטו בעבר)" if result["restored"] else "")
+                           + f"; דולגו {result['skipped']:,} שכבר היו במערכת.")
+                    if result["tax_filled"]:
+                        msg += f" מס המכירות עודכן ב-{result['tax_filled']:,} שורות."
+                    if result["us_copies_removed"]:
+                        msg += f" נמחקו {result['us_copies_removed']:,} עותקי US שגויים."
+                    st.success(_iso(msg))
+                    # Expose affected years so the caller can run their own sync logic
+                    st.session_state["amazon_uploaded_years"] = {tx["year"] for tx in pend["tx"]}
+            else:
+                st.info(_iso("אין מה לייבא: כל השורות בקובץ כבר במערכת."))

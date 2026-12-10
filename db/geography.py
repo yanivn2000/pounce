@@ -13,14 +13,6 @@ Country handling:
 """
 from .database import get_conn
 
-_CURRENCY_TO_MP = {
-    "USD": "amazon.com",   "CAD": "amazon.ca",
-    "GBP": "amazon.co.uk", "EUR": "amazon.de",
-    "AUD": "amazon.com.au", "SEK": "amazon.se",
-    "PLN": "amazon.pl",    "MXN": "amazon.com.mx",
-    "BRL": "amazon.com.br",
-}
-
 # Marketplace that represents each country (for coverage denominator)
 _COUNTRY_MP = {"US": "amazon.com", "CA": "amazon.ca", "GB": "amazon.co.uk"}
 
@@ -45,14 +37,13 @@ _EXCL_STATUS = "('Cancelled','Pending')"
 
 
 def _load_fx(conn):
-    return {r[0]: r[1] for r in conn.execute(
-        "SELECT marketplace, rate FROM fx_rates").fetchall()}
+    from .fx import Rates
+    return Rates(conn)
 
 
-def _to_usd(amount, currency, fx):
-    mp = _CURRENCY_TO_MP.get(currency)
-    rate = fx.get(mp) if mp else None
-    return amount / rate if rate else amount
+def _to_usd(amount, currency, fx, ym):
+    """At the ECB average of the order month (db/fx.py)."""
+    return fx.to_usd(amount, currency or "USD", ym)
 
 
 def _date_clause(start, end):
@@ -95,21 +86,21 @@ def geo_sales_by_region(country, start, end):
     dc, dp = _date_clause(start, end)
     region_expr = "UPPER(TRIM(ship_city))" if country == "GB" else "TRIM(ship_state)"
     rows = conn.execute(
-        f"SELECT {region_expr} AS region, currency, "
+        f"SELECT {region_expr} AS region, currency, substr(order_date,1,7) AS ym, "
         f"SUM(quantity) AS units, SUM(item_price) AS rev, COUNT(*) AS orders "
         f"FROM orders "
         f"WHERE ship_country=? {dc} "
         f"AND COALESCE(order_status,'') NOT IN {_EXCL_STATUS} "
         f"AND {region_expr} IS NOT NULL AND {region_expr}!='' "
-        f"GROUP BY region, currency",
+        f"GROUP BY region, currency, ym",
         [country] + dp).fetchall()
     conn.close()
 
     agg = {}
-    for region, ccy, units, rev, orders in rows:
+    for region, ccy, ym, units, rev, orders in rows:
         d = agg.setdefault(region, {"units": 0, "revenue": 0.0, "orders": 0})
         d["units"] += int(units or 0)
-        d["revenue"] += _to_usd(float(rev or 0), ccy, fx)
+        d["revenue"] += _to_usd(float(rev or 0), ccy, fx, ym)
         d["orders"] += int(orders or 0)
 
     disp = _city_display if country == "GB" else (lambda r: _state_display(country, r))
@@ -129,21 +120,21 @@ def geo_sales_by_city(country, region_key, start, end):
     fx = _load_fx(conn)
     dc, dp = _date_clause(start, end)
     rows = conn.execute(
-        f"SELECT UPPER(TRIM(ship_city)) AS city, currency, "
+        f"SELECT UPPER(TRIM(ship_city)) AS city, currency, substr(order_date,1,7) AS ym, "
         f"SUM(quantity) AS units, SUM(item_price) AS rev, COUNT(*) AS orders "
         f"FROM orders "
         f"WHERE ship_country=? AND TRIM(ship_state)=? {dc} "
         f"AND COALESCE(order_status,'') NOT IN {_EXCL_STATUS} "
         f"AND ship_city IS NOT NULL AND TRIM(ship_city)!='' "
-        f"GROUP BY city, currency",
+        f"GROUP BY city, currency, ym",
         [country, region_key] + dp).fetchall()
     conn.close()
 
     agg = {}
-    for city, ccy, units, rev, orders in rows:
+    for city, ccy, ym, units, rev, orders in rows:
         d = agg.setdefault(city, {"units": 0, "revenue": 0.0, "orders": 0})
         d["units"] += int(units or 0)
-        d["revenue"] += _to_usd(float(rev or 0), ccy, fx)
+        d["revenue"] += _to_usd(float(rev or 0), ccy, fx, ym)
         d["orders"] += int(orders or 0)
     out = [{"region": _city_display(k), "units": v["units"],
             "revenue": round(v["revenue"], 0), "orders": v["orders"]}

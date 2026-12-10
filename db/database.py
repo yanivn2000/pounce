@@ -287,8 +287,9 @@ def init_db():
     _migrate_bid_changes_source(conn)
     # Amazon transactions module
     from db.amazon_module import init_amazon_tables
-    init_amazon_tables(conn)
+    init_amazon_tables(conn)     # also adds sales_tax / sales_tax_src
     _migrate_tx_us_twins(conn)   # needs amazon_transactions
+    _migrate_tx_ca_tax_estimate(conn)   # needs sales_tax
     # Aged inventory surcharge
     from db.aged_inventory import init_aged_inventory_table
     init_aged_inventory_table(conn)
@@ -1349,11 +1350,31 @@ def _migrate_orders_marketplace_fix(conn: sqlite3.Connection):
                          "amazon_com_other_currency": left})))
 
 
+def _migrate_tx_ca_tax_estimate(conn: sqlite3.Connection):
+    """One-time: estimate the sales tax of CA Order/Refund rows stored before the
+    sales_tax column existed (amazon_module.estimate_ca_sales_tax), so every month
+    of the P&L leaves Canada's GST/HST out of income, not only re-uploaded ones."""
+    key = "migr_tx_ca_tax_est_v1"
+    if conn.execute("SELECT 1 FROM app_settings WHERE key=?", (key,)).fetchone():
+        return
+    import json
+    from db.amazon_module import estimate_ca_sales_tax
+    try:
+        result = estimate_ca_sales_tax(conn)
+    except Exception as e:   # never take the app down over a backfill; retried next start
+        import logging
+        logging.getLogger(__name__).warning("%s failed: %s", key, e)
+        return
+    conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+                 (key, json.dumps(result)))
+    conn.commit()
+
+
 def _migrate_tx_us_twins(conn: sqlite3.Connection):
     """One-time: delete the US-filed copies of CA/UK/IE transaction rows (transfers,
     ad fees, reimbursements) left by the pre-2026-06-16 importer — they inflated US
-    deposits and double-counted ads. See amazon_module.remove_us_twin_copies; new
-    uploads run the same cleanup for their dates."""
+    deposits and double-counted ads. See amazon_module.remove_us_twin_copies. An
+    upload removes the US copies of the rows it brings (insert_transactions)."""
     key = "migr_tx_us_twins_v1"
     if conn.execute("SELECT 1 FROM app_settings WHERE key=?", (key,)).fetchone():
         return

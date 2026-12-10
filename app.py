@@ -22,7 +22,7 @@ from products import (
     delete_product_db, migrate_csv_to_db, DB_COLUMNS,
 )
 from db.database import init_db, get_conn, flag_force_logout, check_and_clear_force_logout, list_force_logout_users
-from db.amazon_module import init_amazon_tables, parse_amazon_transactions, insert_transactions, get_amazon_report
+from db.amazon_module import init_amazon_tables
 from db.performance import save_performance_snapshot, get_performance_alerts, get_bad_roas_campaigns, reset_snapshots, get_snapshot_count, get_snapshot_summary
 from db.bid_changes import (
     record_bid_changes, record_placement_snapshots,
@@ -98,6 +98,12 @@ from db.returns import (
 )
 
 init_db()
+# Exchange rates: fetch missing / unfinished ECB monthly averages in a background
+# thread (at most every 6h per process; never blocks a page; keeps stored rates on
+# failure) — db/fx.py is the one FX source of every screen.
+from db import fx as _fx_mod
+from db.database import DB_PATH as _DB_PATH
+_fx_mod.refresh_in_background(_DB_PATH)
 # ── Session isolation ─────────────────────────────────────────────────────────
 if "session_id" not in st.session_state:
     st.session_state.session_id = str(uuid.uuid4())
@@ -979,11 +985,45 @@ if _nav == "📦 Inventory":
         st.divider()
 
         # ── FX Rates ──────────────────────────────────────────────────────────
-        st.markdown("### 💱 Exchange Rates (USD → local)")
+        st.markdown("### 💱 Exchange Rates")
+        from db.fx import Rates as _FxR, MONTHS as _FX_MONTHS, refresh as _fx_refresh
+        _fxc = get_conn()
+        _fxr = _FxR(_fxc)
         st.markdown(
             f"<p style='font-size:0.83rem;color:{T['text_secondary']};'>"
-            f"Rate = local currency units per 1 USD. Used to convert your USD product costs "
-            f"to local currency before the break-even margin calculation.</p>",
+            f"Every screen converts with the same rates: the <b>monthly average of the ECB "
+            f"reference rate</b> for the month the amount belongs to (fetched automatically "
+            f"from the ECB via frankfurter.dev, refreshed every few hours; the current month "
+            f"uses its average so far, future months the latest). The ad break-even uses the "
+            f"latest month. The table further down is only a fallback for a currency the ECB "
+            f"doesn't quote.</p>",
+            unsafe_allow_html=True,
+        )
+        _fx_ccys = [c for c in ("CAD", "GBP", "EUR", "AUD", "SEK", "PLN", "MXN") if c in _fxr._months]
+        if _fx_ccys:
+            _fx_rows = []
+            for _fy, _fm in sorted({k for c in _fx_ccys for k in _fxr._months[c]}, reverse=True)[:14]:
+                _fx_rows.append({"Month": f"{_fy}-{_fm:02d}", **{
+                    f"{c} (USD per 1)": _fxr.monthly.get((c, _fy, _fm)) for c in _fx_ccys}})
+            st.dataframe(pd.DataFrame(_fx_rows), hide_index=True, use_container_width=True,
+                         column_config={k: st.column_config.NumberColumn(format="%.4f")
+                                        for k in _fx_rows[0] if k != "Month"})
+        else:
+            st.warning("No ECB rates stored yet — screens use the fallback table below until "
+                       "the first fetch succeeds.")
+        if st.button("🔄 Refresh ECB rates now", key="btn_fx_refresh"):
+            with st.spinner("Fetching ECB rates…"):
+                _fx_res = _fx_refresh(_fxc)
+            if _fx_res["error"]:
+                st.error(f"Couldn't fetch rates: {_fx_res['error']}")
+            else:
+                st.success(f"Updated {len(_fx_res['months'])} month(s).")
+                st.rerun()
+        _fxc.close()
+        st.markdown(
+            f"<p style='font-size:0.83rem;color:{T['text_secondary']};'>"
+            f"<b>Fallback rates</b> (local currency units per 1 USD) — used only for a "
+            f"currency with no ECB rate.</p>",
             unsafe_allow_html=True,
         )
         _fx_df = get_fx_rates_df()
@@ -2080,7 +2120,11 @@ if _nav == "📦 Inventory" and _inv_nav == "📦 Long Storage":
         # ── 🔴 Already in LTSF (365+ days) ──────────────────────────────────
         _ltsf_df = get_aged_inventory_alerts(min_lower=365)
         if not _ltsf_df.empty:
-            _ltsf_total = _ltsf_df["total_charged"].sum()
+            # fees are in each marketplace's currency — convert at the latest ECB month
+            from db.fx import Rates as _LtR
+            _ltc = get_conn(); _ltr = _LtR(_ltc); _ltc.close()
+            _ltsf_total = sum(_ltr.to_usd(a, c or "USD")
+                              for a, c in zip(_ltsf_df["total_charged"], _ltsf_df["currency"]))
             _ltsf_units = int(_ltsf_df["total_units"].sum())
             st.error(
                 f"🔴 **Already in Long-Term Storage Fee (365+ days)** — "
@@ -6305,8 +6349,14 @@ if _nav == "📣 Ads":
                     f"Prime candidates for negative keywords or bid reduction.</p>",
                     unsafe_allow_html=True,
                 )
-                st.metric("Total wasted spend", f"${_ws_df['spend'].sum():,.2f}",
-                          help="Across all zero-purchase keywords in latest snapshot")
+                # spend is in each marketplace's currency — total in USD at the latest ECB month
+                from db.fx import Rates as _WsR, MP_TO_CURRENCY as _WS_MP_CCY
+                _wsc = get_conn(); _wsr = _WsR(_wsc); _wsc.close()
+                _ws_total = sum(_wsr.to_usd(a, _WS_MP_CCY.get(m, "USD"))
+                                for a, m in zip(_ws_df["spend"], _ws_df["marketplace"]))
+                st.metric("Total wasted spend", f"${_ws_total:,.2f}",
+                          help="Across all zero-purchase keywords in latest snapshot "
+                               "(each marketplace's spend converted to USD)")
                 _ws_display = _ws_df[[
                     "campaign_name", "keyword_text", "match_type",
                     "marketplace", "spend", "clicks", "impressions",
@@ -6891,33 +6941,23 @@ if _nav == "📣 Ads":
 # TAB 5 — AMAZON TRANSACTIONS
 # ══════════════════════════════════════════════════════════════════════════════
 if _nav == "🛒 Amazon Transactions":
-    from db.amazon_module import render_amazon_upload_ui, init_amazon_tables, MONTHS
+    from db.amazon_module import (render_amazon_upload_ui, init_amazon_tables, MONTHS,
+                                  NET_EX_TAX_SQL, TAX_OWED_SQL, TAX_COLLECTED_SQL,
+                                  TAX_AD_ITC_SQL)
     from db.database import get_conn as _amz_get_conn
+    from db.fx import Rates as _FxRates
 
     _amz_conn = _amz_get_conn()
     init_amazon_tables(_amz_conn)   # no-op if tables exist
 
     st.markdown("## 💰 Amazon P&L")
 
-    # ── FX: pounce.db schema = marketplace/rate  where rate = local-per-USD ──────
-    # e.g. amazon.ca=1.36 means 1 USD = 1.36 CAD  →  to_usd = amount / rate
-    _fx_mp = {r[0]: r[1] for r in _amz_conn.execute(
-        "SELECT marketplace, rate FROM fx_rates"
-    ).fetchall()}
-    _CURRENCY_TO_MP = {
-        "USD": "amazon.com",    "CAD": "amazon.ca",
-        "GBP": "amazon.co.uk", "EUR": "amazon.de",
-        "AUD": "amazon.com.au","SEK": "amazon.se",
-        "PLN": "amazon.pl",    "MXN": "amazon.com.mx",
-        "BRL": "amazon.com.br",
-    }
+    # ── FX: the ECB monthly average of each amount's month (db/fx.py — one source
+    #    for every screen); `when` = (year, month name) or 'YYYY-MM'.
+    _amz_fx = _FxRates(_amz_conn)
 
-    def _to_usd(amount, currency):
-        mp   = _CURRENCY_TO_MP.get(currency)
-        rate = _fx_mp.get(mp) if mp else None
-        if rate:
-            return amount / rate
-        return amount  # unknown currency — pass through as-is
+    def _to_usd(amount, currency, when=None):
+        return _amz_fx.to_usd(amount, currency or "USD", when)
 
     # ── Upload section ────────────────────────────────────────────────────────────
     with st.expander("📤 Upload Transaction View", expanded=False):
@@ -6952,13 +6992,17 @@ if _nav == "🛒 Amazon Transactions":
         _amz_params = [_sel_year] + _sel_mps
 
         # ── Aggregate by type/month/currency ──────────────────────────────────────
+        # net = net_total minus Canada's GST/HST (owed to CRA, not income — see
+        # amazon_module.TAX_OWED_SQL); tax_coll / tax_itc keep it visible.
         _rows = _amz_conn.execute(f"""
             SELECT tx_type, month, currency,
                    SUM(gross_sales)   AS gross,
                    SUM(promo_rebates) AS promos,
                    SUM(amazon_fees)   AS fees,
                    SUM(withheld_tax)  AS withheld,
-                   SUM(net_total)     AS net,
+                   SUM({NET_EX_TAX_SQL}) AS net,
+                   SUM({TAX_COLLECTED_SQL}) AS tax_coll,
+                   SUM({TAX_AD_ITC_SQL})    AS tax_itc,
                    COUNT(*)           AS cnt
             FROM amazon_transactions
             WHERE year=?
@@ -6969,6 +7013,7 @@ if _nav == "🛒 Amazon Transactions":
 
         # Totals + monthly buckets
         _gross_tot = _promos_tot = _fees_tot = _net_tot = _ref_tot = 0.0
+        _tax_coll_tot = _tax_itc_tot = 0.0
         _monthly = {m: {"gross": 0.0, "fees": 0.0, "refunds": 0.0, "net": 0.0}
                     for m in MONTHS}
 
@@ -6976,10 +7021,13 @@ if _nav == "🛒 Amazon Transactions":
             m, cur = r["month"], r["currency"]
             if m not in MONTHS:
                 continue
-            g   = _to_usd(r["gross"]   or 0, cur)
-            f   = _to_usd(r["fees"]    or 0, cur)
-            n   = _to_usd(r["net"]     or 0, cur)
-            pr  = _to_usd(r["promos"]  or 0, cur)
+            _w  = (_sel_year, m)
+            g   = _to_usd(r["gross"]   or 0, cur, _w)
+            f   = _to_usd(r["fees"]    or 0, cur, _w)
+            n   = _to_usd(r["net"]     or 0, cur, _w)
+            pr  = _to_usd(r["promos"]  or 0, cur, _w)
+            _tax_coll_tot += _to_usd(r["tax_coll"] or 0, cur, _w)
+            _tax_itc_tot  += _to_usd(r["tax_itc"]  or 0, cur, _w)
             _net_tot   += n
             _fees_tot  += f
             _promos_tot += pr
@@ -6998,7 +7046,18 @@ if _nav == "🛒 Amazon Transactions":
         _k2.metric("🔁 Refunds",      f"${abs(_ref_tot):,.0f}")
         _k3.metric("💸 Amazon Fees",  f"${abs(_fees_tot):,.0f}")
         _k4.metric("🏷️ Promos",       f"${abs(_promos_tot):,.0f}")
-        _k5.metric("✅ Net Received",  f"${_net_tot:,.0f}")
+        _k5.metric("✅ Net Received",  f"${_net_tot:,.0f}",
+                   help="What Amazon paid for the period's activity, minus Canada's "
+                        "GST/HST (owed to CRA, not income).")
+        if abs(_tax_coll_tot) >= 0.5 or abs(_tax_itc_tot) >= 0.5:
+            _amz_owed = _tax_coll_tot + _tax_itc_tot
+            st.markdown(
+                f"<div dir='rtl' style='font-size:0.85rem;color:{T['text_secondary']};margin:0.2rem 0'>"
+                f"<b>מס לרשות המסים בקנדה (<bdi>CRA</bdi>): ${_amz_owed:,.0f}</b> — לא נספר כהכנסה. "
+                f"<bdi>GST/HST</bdi> שאמזון גבתה מהלקוחות והעבירה אליך עם התשלום: ${_tax_coll_tot:,.0f}, "
+                f"פחות <bdi>HST</bdi> ששולם על חשבוניות הפרסום בקנדה (מקוזז כ-<bdi>ITC</bdi>): "
+                f"${-_tax_itc_tot + 0.0:,.0f}. הוא כן מגיע לבנק, ולכן נשאר בתחזית המזומנים."
+                f"</div>", unsafe_allow_html=True)
 
         st.markdown("<div style='margin:4px 0'></div>", unsafe_allow_html=True)
 
@@ -7024,36 +7083,37 @@ if _nav == "🛒 Amazon Transactions":
                    "OR product_details LIKE '%publicité%' OR product_details LIKE '%pubblicità%' "
                    "OR product_details='Koszt reklamy'")
 
-            def _usd_sum(rows):
-                return sum(_to_usd(float(r[1] or 0), r[0]) for r in rows)
+            def _usd_sum(rows, when):
+                return sum(_to_usd(float(r[1] or 0), r[0], when) for r in rows)
 
             def _q(sql, p):
                 return conn.execute(sql, p).fetchall()
 
             def _vals(y, m_name, mp):
                 p = [y, m_name, mp]
-                sales = _usd_sum(_q(
+                _usd_sum_w = lambda rows: _usd_sum(rows, (y, m_name))
+                sales = _usd_sum_w(_q(
                     "SELECT currency,SUM(gross_sales) FROM amazon_transactions "
                     "WHERE year=? AND month=? AND tx_type='Order' AND marketplace=? GROUP BY currency", p))
-                fees = _usd_sum(_q(
+                fees = _usd_sum_w(_q(
                     "SELECT currency,SUM(ABS(amazon_fees)) FROM amazon_transactions "
                     "WHERE year=? AND month=? AND tx_type='Order' AND marketplace=? GROUP BY currency", p))
-                refunds = _usd_sum(_q(
-                    "SELECT currency,SUM(ABS(net_total)) FROM amazon_transactions "
+                refunds = _usd_sum_w(_q(
+                    f"SELECT currency,ABS(SUM({NET_EX_TAX_SQL})) FROM amazon_transactions "
                     "WHERE year=? AND month=? AND tx_type='Refund' AND marketplace=? GROUP BY currency", p))
-                adv = _usd_sum(_q(
-                    f"SELECT currency,SUM(ABS(net_total)) FROM amazon_transactions "
+                adv = _usd_sum_w(_q(
+                    f"SELECT currency,SUM(ABS({NET_EX_TAX_SQL})) FROM amazon_transactions "
                     f"WHERE year=? AND month=? AND tx_type='Service Fee' AND ({_AV}) "
                     f"AND marketplace=? GROUP BY currency", p))
-                storage = _usd_sum(_q(
+                storage = _usd_sum_w(_q(
                     f"SELECT currency,SUM(ABS(net_total)) FROM amazon_transactions "
                     f"WHERE year=? AND month=? AND {_STORAGE_PRED} "
                     f"AND marketplace=? GROUP BY currency", p))
-                lt_storage = _usd_sum(_q(
+                lt_storage = _usd_sum_w(_q(
                     f"SELECT currency,SUM(ABS(net_total)) FROM amazon_transactions "
                     f"WHERE year=? AND month=? AND {_LT_STORAGE_PRED} "
                     f"AND marketplace=? GROUP BY currency", p))
-                coupons = _usd_sum(_q(
+                coupons = _usd_sum_w(_q(
                     "SELECT currency,SUM(ABS(net_total)) FROM amazon_transactions "
                     "WHERE year=? AND month=? AND tx_type='Service Fee' "
                     "AND LOWER(product_details) LIKE '%coupon%' "
@@ -7181,6 +7241,7 @@ if _nav == "🛒 Amazon Transactions":
             "📦 Storage":           "storage",
             "📦 Long-term Storage": "lt_storage",
             "🧾 VAT / Tax":         "vat",
+            "🍁 GST/HST owed (CA)": "gst_owed",
             "✅ Net Revenue":       "net",
             "🏷️ Promos":            "promos",
         }
@@ -7207,19 +7268,24 @@ if _nav == "🛒 Amazon Transactions":
                 # ASINs not in sellerboard_cogs contribute 0 (old DB costs excluded).
                 _sb_map = _get_sb_costs(conn)        # {ASIN_UPPER: cost_usd}
                 ph = ",".join("?" * len(mps))
+                # Each order once, in the month of its first Order row: joining
+                # every Order row counted an order's units once per row (Amazon
+                # prints a row per shipped item/unit) — units were ~5-15% high.
                 _unit_rows = conn.execute(f"""
-                    SELECT at.month, o.asin, SUM(o.quantity) AS units
-                    FROM amazon_transactions at
-                    JOIN orders o ON o.order_id = at.order_id
-                    WHERE at.year = ?
-                      AND at.tx_type = 'Order'
-                      AND at.marketplace IN ({ph})
-                      AND o.order_status NOT IN ('Cancelled', 'Pending')
-                    GROUP BY at.month, o.asin
-                """, [year] + mps).fetchall()
+                    SELECT t.mm, o.asin, SUM(o.quantity) AS units
+                    FROM (SELECT order_id, CAST(substr(MIN(tx_date), 6, 2) AS INTEGER) AS mm
+                          FROM amazon_transactions
+                          WHERE tx_type = 'Order' AND marketplace IN ({ph})
+                            AND COALESCE(order_id, '') NOT IN ('', '---')
+                          GROUP BY order_id
+                          HAVING substr(MIN(tx_date), 1, 4) = ?) t
+                    JOIN orders o ON o.order_id = t.order_id
+                    WHERE o.order_status NOT IN ('Cancelled', 'Pending')
+                    GROUP BY t.mm, o.asin
+                """, mps + [str(year)]).fetchall()
                 _monthly_cogs: dict = {}
                 for _ur in _unit_rows:
-                    _m = _ur[0]
+                    _m = MONTHS[int(_ur[0]) - 1] if _ur[0] else None
                     if _m not in MONTHS:
                         continue
                     _asin = str(_ur[1] or "").upper()
@@ -7269,9 +7335,9 @@ if _nav == "🛒 Amazon Transactions":
             # All queries group by month + currency so we can apply FX → USD
             _Q = {
                 "sales":        f"SELECT month, currency, SUM(gross_sales)    FROM amazon_transactions WHERE year=? AND tx_type='Order' AND marketplace IN ({ph}) GROUP BY month, currency",
-                "refunds":      f"SELECT month, currency, SUM(ABS(net_total)) FROM amazon_transactions WHERE year=? AND tx_type='Refund' AND marketplace IN ({ph}) GROUP BY month, currency",
+                "refunds":      f"SELECT month, currency, ABS(SUM({NET_EX_TAX_SQL})) FROM amazon_transactions WHERE year=? AND tx_type='Refund' AND marketplace IN ({ph}) GROUP BY month, currency",
                 "amazon_fees":  f"SELECT month, currency, SUM(ABS(amazon_fees)) FROM amazon_transactions WHERE year=? AND tx_type='Order' AND marketplace IN ({ph}) GROUP BY month, currency",
-                "advertising": f"""SELECT month, currency, SUM(ABS(net_total))
+                "advertising": f"""SELECT month, currency, SUM(ABS({NET_EX_TAX_SQL}))
                     FROM amazon_transactions
                     WHERE year=? AND tx_type='Service Fee'
                       AND (
@@ -7286,7 +7352,8 @@ if _nav == "🛒 Amazon Transactions":
                 "storage":    f"SELECT month, currency, SUM(ABS(net_total)) FROM amazon_transactions WHERE year=? AND {_STORAGE_PRED} AND marketplace IN ({ph}) GROUP BY month, currency",
                 "lt_storage": f"SELECT month, currency, SUM(ABS(net_total)) FROM amazon_transactions WHERE year=? AND {_LT_STORAGE_PRED} AND marketplace IN ({ph}) GROUP BY month, currency",
                 "vat":        f"SELECT month, currency, SUM(ABS(withheld_tax)) FROM amazon_transactions WHERE year=? AND marketplace IN ({ph}) GROUP BY month, currency",
-                "net":        f"SELECT month, currency, SUM(net_total) FROM amazon_transactions WHERE year=? AND tx_type NOT IN ('{_TRANSFER_TYPES}') AND COALESCE(product_details,'') NOT IN ('{_FREIGHT_EXCLUDE}') AND marketplace IN ({ph}) GROUP BY month, currency",
+                "net":        f"SELECT month, currency, SUM({NET_EX_TAX_SQL}) FROM amazon_transactions WHERE year=? AND tx_type NOT IN ('{_TRANSFER_TYPES}') AND COALESCE(product_details,'') NOT IN ('{_FREIGHT_EXCLUDE}') AND marketplace IN ({ph}) GROUP BY month, currency",
+                "gst_owed":   f"SELECT month, currency, SUM({TAX_OWED_SQL}) FROM amazon_transactions WHERE year=? AND marketplace IN ({ph}) GROUP BY month, currency",
                 "promos":     f"SELECT month, currency, SUM(ABS(promo_rebates)) FROM amazon_transactions WHERE year=? AND marketplace IN ({ph}) GROUP BY month, currency",
             }
             rows = conn.execute(_Q[metric], p).fetchall()
@@ -7295,7 +7362,7 @@ if _nav == "🛒 Amazon Transactions":
                 _m, _cur, _val = r[0], r[1], float(r[2] or 0)
                 if _m not in MONTHS:
                     continue
-                _out[_m] = _out.get(_m, 0.0) + _to_usd(_val, _cur or "USD")
+                _out[_m] = _out.get(_m, 0.0) + _to_usd(_val, _cur or "USD", (year, _m))
             return _out
 
         # Query data for chart
@@ -7345,7 +7412,9 @@ if _nav == "🛒 Amazon Transactions":
         st.caption(
             "COGS = SellerBoard landed cost per unit × units ordered.  "
             "Net = operational Amazon payout after all fees, ads, refunds & taxes, "
-            "**excluding** one-time inbound freight (FBA International Freight shipping + duties/taxes).  "
+            "**excluding** one-time inbound freight (FBA International Freight shipping + duties/taxes) "
+            "and Canada's GST/HST (collected from buyers and owed to CRA; the HST on CA ad invoices "
+            "is claimed back, so ads count without it).  "
             "Period = selected year + marketplaces above."
         )
 
@@ -7377,7 +7446,8 @@ if _nav == "🛒 Amazon Transactions":
         _kp3.metric("🟢 Gross Margin",      f"{_safe(_sales_t - _cogs_t, _sales_t)*100:.0f}%",
                     help="(Sales − COGS) ÷ Sales — product profit as % of sales")
         _kp4.metric("💰 Net Payout Margin", f"{_safe(_net_t, _sales_t)*100:.0f}%",
-                    help="Net Amazon payout ÷ Sales — % of every sales $ that actually lands in your account")
+                    help="Net Amazon payout ÷ Sales — % of every sales $ you keep from Amazon "
+                         "(Canada's GST/HST excluded: it reaches your account but is owed to CRA)")
         _kp5.metric("🎯 True Net Margin",   f"{_safe(_net_t - _cogs_t, _sales_t)*100:.0f}%",
                     help="(Net − COGS) ÷ Sales — real bottom-line % after BOTH Amazon fees and product cost")
         _kp6.metric("🪙 Real Profit",       f"${_net_t - _cogs_t:,.0f}",
@@ -7488,35 +7558,48 @@ if _nav == "🛒 Amazon Transactions":
                 )
 
         # ── By marketplace ────────────────────────────────────────────────────────
+        # per month too, so each month converts at its own rate
         _mp_rows = _amz_conn.execute(f"""
-            SELECT marketplace, currency,
+            SELECT marketplace, currency, month,
                    SUM(CASE WHEN tx_type='Order' THEN gross_sales ELSE 0 END) AS gross,
-                   SUM(CASE WHEN tx_type='Refund' THEN net_total  ELSE 0 END) AS refunds,
+                   SUM(CASE WHEN tx_type='Refund' THEN {NET_EX_TAX_SQL} ELSE 0 END) AS refunds,
                    SUM(amazon_fees)  AS fees,
-                   SUM(net_total)    AS net,
+                   SUM({NET_EX_TAX_SQL}) AS net,
+                   SUM({TAX_OWED_SQL})   AS tax,
                    COUNT(*)          AS cnt
             FROM amazon_transactions
             WHERE year=?
               AND tx_type NOT IN ('Transfer','Debt')
               AND marketplace IN ({_mp_ph})
-            GROUP BY marketplace, currency
-            ORDER BY ABS(SUM(net_total)) DESC
+            GROUP BY marketplace, currency, month
         """, _amz_params).fetchall()
 
         if _mp_rows:
             st.markdown("**By Marketplace (USD)**")
-            _mp_data = []
+            _mp_acc = {}
             for r in _mp_rows:
-                cur = r["currency"]
-                _mp_data.append({
-                    "Marketplace":  r["marketplace"],
-                    "Cur":          cur,
-                    "Gross $":      round(_to_usd(r["gross"]   or 0, cur)),
-                    "Refunds $":    round(abs(_to_usd(r["refunds"] or 0, cur))),
-                    "Fees $":       round(abs(_to_usd(r["fees"]    or 0, cur))),
-                    "Net $":        round(_to_usd(r["net"]     or 0, cur)),
-                    "Txns":         r["cnt"],
-                })
+                cur, _w = r["currency"], (_sel_year, r["month"])
+                if r["month"] not in MONTHS:
+                    continue
+                _a = _mp_acc.setdefault((r["marketplace"], cur), {
+                    "Marketplace": r["marketplace"], "Cur": cur, "Gross $": 0.0,
+                    "Refunds $": 0.0, "Fees $": 0.0, "Net $": 0.0, "GST/HST owed $": 0.0,
+                    "Txns": 0})
+                _a["Gross $"]        += _to_usd(r["gross"]   or 0, cur, _w)
+                _a["Refunds $"]      += _to_usd(r["refunds"] or 0, cur, _w)
+                _a["Fees $"]         += _to_usd(r["fees"]    or 0, cur, _w)
+                _a["Net $"]          += _to_usd(r["net"]     or 0, cur, _w)
+                _a["GST/HST owed $"] += _to_usd(r["tax"]     or 0, cur, _w)
+                _a["Txns"]           += r["cnt"]
+            _mp_data = sorted(_mp_acc.values(), key=lambda d: -abs(d["Net $"]))
+            for _a in _mp_data:
+                for _k in ("Gross $", "Net $", "GST/HST owed $"):
+                    _a[_k] = round(_a[_k])
+                for _k in ("Refunds $", "Fees $"):
+                    _a[_k] = round(abs(_a[_k]))
+            if not any(_a["GST/HST owed $"] for _a in _mp_data):
+                for _a in _mp_data:
+                    _a.pop("GST/HST owed $")
             st.dataframe(
                 pd.DataFrame(_mp_data), use_container_width=True, hide_index=True,
                 column_config={
@@ -7526,6 +7609,10 @@ if _nav == "🛒 Amazon Transactions":
                     "Refunds $":   st.column_config.NumberColumn(format="$%d", width=90),
                     "Fees $":      st.column_config.NumberColumn(format="$%d", width=90),
                     "Net $":       st.column_config.NumberColumn(format="$%d", width=90),
+                    "GST/HST owed $": st.column_config.NumberColumn(
+                        format="$%d", width=110,
+                        help="Canada: GST/HST Amazon paid out with the sales, minus HST paid on "
+                             "ad invoices — owed to CRA, not in Net."),
                     "Txns":        st.column_config.NumberColumn(format="%d",  width=70),
                 }
             )
@@ -7904,18 +7991,15 @@ if _nav == "💰 Cash Forecast":
     # ── Settings bar (persisted in DB) ───────────────────────────────────────
     _s1, _s2, _s3, _s4 = st.columns([1, 1, 1, 1])
     with _s1:
-        _saved_rate = get_setting(_cf_conn, "usd_nis")
-        if not _saved_rate or _saved_rate == "3.62":
-            _rate_row = _cf_conn.execute(
-                "SELECT rate FROM monthly_fx_rates WHERE currency='ILS' ORDER BY year DESC, month DESC LIMIT 1"
-            ).fetchone()
-            if _rate_row:
-                _saved_rate = str(round(float(_rate_row[0]), 2))
+        # The one NIS rate of the Cash Forecast: flows, opening balance and the
+        # Accounts totals all convert ILS with it.
+        _saved_rate = get_setting(_cf_conn, "usd_nis") or "3.62"
         _cf_usd_nis = st.number_input(
             "USD / NIS rate", min_value=2.0, max_value=6.0,
             value=float(_saved_rate),
             step=0.01, key="cf_usd_nis",
-            help="Used to convert ILS ↔ USD in the merged total view"
+            help="Converts ILS ↔ USD everywhere in the Cash Forecast: flows, opening balance "
+                 "and the Accounts & Balances totals"
         )
         if str(_cf_usd_nis) != st.session_state.get("_cf_saved_usd_nis", ""):
             set_setting(_cf_conn, "usd_nis", _cf_usd_nis)
@@ -7978,22 +8062,14 @@ if _nav == "💰 Cash Forecast":
         )
 
         # ── Single opening balance = all accounts converted to USD ────────
-        # Use the same ILS rate chain as the Accounts & Balances summary so
-        # opening balance always matches the grand total shown there.
+        # ILS at the USD/NIS setting above — the same rate as the flows and the
+        # Accounts & Balances totals (it used a hardcoded 3.7 before 2026-12).
         def _to_usd_display(amount, currency, rate):
             if currency == "USD":  return amount
             if currency == "ILS":  return amount / rate if rate else 0.0
             return amount
 
-        _ob_rate_row = _cf_conn.execute(
-            "SELECT rate FROM fx_rates WHERE marketplace='amazon.co.il' "
-            "UNION SELECT rate FROM fx_rates WHERE marketplace LIKE '%il%' LIMIT 1"
-        ).fetchone()
-        if not _ob_rate_row:
-            _ob_rate_row = _cf_conn.execute(
-                "SELECT rate FROM monthly_fx_rates WHERE currency='ILS' ORDER BY year DESC, month DESC LIMIT 1"
-            ).fetchone()
-        _ob_ils_rate = float(_ob_rate_row[0]) if _ob_rate_row else 3.7
+        _ob_ils_rate = float(_cf_usd_nis)
 
         _opening_usd = sum(
             _to_usd_display(a[4], a[3], _ob_ils_rate) for a in _cf_accounts
@@ -8330,16 +8406,8 @@ if _nav == "💰 Cash Forecast":
         # ── Balance summary ───────────────────────────────────────────────────
         _sum_usd = sum(float(a[4]) for a in _cf_accs if a[3] == "USD")
         _sum_ils = sum(float(a[4]) for a in _cf_accs if a[3] == "ILS")
-        _ils_usd_rate = cf_conn.execute(
-            "SELECT rate FROM fx_rates WHERE marketplace='amazon.co.il' "
-            "UNION SELECT rate FROM fx_rates WHERE marketplace LIKE '%il%' LIMIT 1"
-        ).fetchone()
-        # fallback: get ILS rate from monthly_fx_rates or hardcode ~3.7
-        if not _ils_usd_rate:
-            _ils_usd_rate = cf_conn.execute(
-                "SELECT rate FROM monthly_fx_rates WHERE currency='ILS' ORDER BY year DESC, month DESC LIMIT 1"
-            ).fetchone()
-        _ils_rate = float(_ils_usd_rate[0]) if _ils_usd_rate else 3.7
+        # the Cash Forecast's USD/NIS setting (same rate as the forecast + opening balance)
+        _ils_rate = float(get_setting(cf_conn, "usd_nis") or 3.62)
         _sum_ils_in_usd = _sum_ils / _ils_rate
         _grand_total_usd = _sum_usd + _sum_ils_in_usd
         _grand_total_ils = _sum_ils + (_sum_usd * _ils_rate)
@@ -8376,7 +8444,7 @@ if _nav == "💰 Cash Forecast":
         import altair as _dp_alt
         import pandas as _dp_pd
         from db.cashflow_module import (get_amazon_deposits, get_amazon_monthly_net,
-                                        get_agl_monthly)
+                                        get_agl_monthly, get_sales_tax_owed_monthly)
 
         def _dp_rtl(html, color=None):
             st.markdown(f"<div dir='rtl' style='color:{color or T['text_secondary']};"
@@ -8426,6 +8494,9 @@ if _nav == "💰 Cash Forecast":
             _dp_agl  = get_agl_monthly(_cf_usd_nis)
             _dp_ship = {m: _dp_agl.get(m, {}).get("ship", 0.0) for m in _dp_months}
             _dp_duty = {m: _dp_agl.get(m, {}).get("duty", 0.0) for m in _dp_months}
+            # Canada's GST/HST inside the potential: it reaches the bank but is owed to
+            # CRA (collected from buyers, minus the HST paid on CA ad invoices)
+            _dp_gst  = get_sales_tax_owed_monthly(_cf_usd_nis)
             # Forward: the forecast's own Amazon payout per month (last year × growth)
             _dp_fc = [(r["ym"], f["amount"]) for r in _cf_result for f in r["flows"]
                       if f.get("name") == "Amazon Payout (auto)" and f.get("reference")]
@@ -8438,6 +8509,9 @@ if _nav == "💰 Cash Forecast":
             _st_ship = [-_dp_ship[m] for m in _dp_months]
             _st_duty = [-_dp_duty[m] for m in _dp_months]
             _st_aft  = [p + s + d for p, s, d in zip(_st_pot, _st_ship, _st_duty)]
+            # memo row, not part of the arithmetic: how much of the potential is owed to CRA
+            _st_gst  = [_dp_gst[m]["owed"] if m in _dp_gst and m in _dp_base else _dp_nan
+                        for m in _dp_months]
             _st_dep  = [float(_dp_m.at[m, "deposit"]) for m in _dp_months]
             _st_card = [float(_dp_m.at[m, "card"]) for m in _dp_months]
             _st_net  = [a + b for a, b in zip(_st_dep, _st_card)]
@@ -8447,7 +8521,9 @@ if _nav == "💰 Cash Forecast":
 
             # ── Stat tiles for the shown window ──────────────────────────────
             _dp_w_ship, _dp_w_duty = -_dp_tot(_st_ship) + 0.0, -_dp_tot(_st_duty) + 0.0   # +0.0: no "$-0"
-            _dp_k = st.columns(5)
+            _dp_w_gst = _dp_tot(_st_gst)
+            _dp_has_gst = abs(_dp_w_gst) >= 0.5
+            _dp_k = st.columns(6 if _dp_has_gst else 5)
             _dp_k[0].metric(_BASE, f"${_dp_tot(_st_pot):,.0f}",
                             help=_dp_iso("ההכנסה מאמזון בחודשים המוצגים, בלי לנכות AGL. "
                                          "זה הבסיס שהתחזית מגדילה."))
@@ -8463,6 +8539,12 @@ if _nav == "💰 Cash Forecast":
             _dp_k[4].metric("הפרש", f"{'-' if _dp_w_gap <= -0.5 else ''}${abs(_dp_w_gap):,.0f}",
                             help=_dp_iso("נטו לבנק פחות הפוטנציאל אחרי AGL. בעיקר תזמון: "
                                          "אמזון מעבירה את הכסף כמה ימים אחרי המכירות."))
+            if len(_dp_k) == 6:
+                _dp_k[5].metric(_dp_iso("מזה מס לקנדה"), f"${_dp_w_gst:,.0f}",
+                                help=_dp_iso("חלק מהפוטנציאל שייך לרשות המסים בקנדה (CRA): GST/HST "
+                                             "שאמזון גבתה מהלקוחות והעבירה עם התשלום, פחות HST ששולם "
+                                             "על חשבוניות הפרסום בקנדה. הכסף מגיע לבנק, אבל צריך "
+                                             "להעביר אותו ל-CRA. ב-P&L הוא לא נספר כהכנסה."))
 
             # ── Chart: one USD axis — deposits up, card charges down, base/forecast lines ──
             _dp_rows = []
@@ -8547,9 +8629,13 @@ if _nav == "💰 Cash Forecast":
                 lambda m: -_dp_agl[m]["duty"] if m in _dp_agl else float("nan")).astype(float)
             _dp_wide["agl_after"] = (_dp_wide[_BASE] + _dp_wide["agl_ship"].fillna(0.0)
                                      + _dp_wide["agl_duty"].fillna(0.0))
+            _dp_wide["gst"] = _dp_wide["ym"].map(
+                lambda m: _dp_gst[m]["owed"] if m in _dp_gst and m in _dp_base else float("nan")
+            ).astype(float)
             # pre-formatted text so a month without a value shows "—", not "null"
             _dp_tip_rows = [(_BASE, _BASE), ("agl_ship", _dp_iso("− שילוח AGL")),
-                            ("agl_duty", _dp_iso("− מכס AGL")), ("agl_after", _dp_iso("= אחרי AGL")),
+                            ("agl_duty", _dp_iso("− מכס AGL")), ("agl_after", _dp_iso("= אחרי AGL"))] + (
+                           [("gst", _dp_iso("מזה מס לקנדה"))] if _dp_has_gst else []) + [
                             (_DEP, _DEP), (_CARD, _CARD), (_FC, _FC)]
             for _dp_i, (_dp_s, _) in enumerate(_dp_tip_rows):
                 _dp_wide[f"t{_dp_i}"] = _dp_wide[_dp_s].map(
@@ -8574,8 +8660,12 @@ if _nav == "💰 Cash Forecast":
                 "העמודות הכחולות הן ההעברות שאמזון ביצעה בפועל לבנק (שורות <bdi>Transfer</bdi> "
                 "בדוחות העסקאות), והכתומות — חיובים בכרטיס כשהיתרה באמזון הייתה שלילית. הקו הירוק "
                 "הוא פוטנציאל ההכנסה של אותו חודש: הפעילות נטו (בלי ההעברות), בלי לנכות "
-                "<bdi>AGL</bdi>. כל הפרסום, כולל ארה״ב, נחשב כיורד מהיתרה. זה גם הבסיס של התחזית "
-                "— הקו המקווקו (חודש מקביל אשתקד × צמיחה). בטבלה מתחת: השילוח והמכס של "
+                "<bdi>AGL</bdi>. כל הפרסום, כולל ארה״ב, נחשב כיורד מהיתרה. הפוטנציאל הוא גם הבסיס של התחזית "
+                "— הקו המקווקו (חודש מקביל אשתקד × צמיחה). סכומים בדולר קנדי, ליש״ט ויורו מומרים "
+                "לפי ממוצע שער ה-<bdi>ECB</bdi> של אותו חודש. " + (
+                    "השורה „מזה <bdi>GST/HST</bdi>” היא החלק מהפוטנציאל ששייך לרשות המסים בקנדה: "
+                    "הוא מגיע לבנק, אבל צריך להעביר אותו ל-<bdi>CRA</bdi>. " if _dp_has_gst else "") +
+                "בטבלה מתחת: השילוח והמכס של "
                 "<bdi>AGL</bdi> כפי שאמזון ניכתה אותם בפועל, ומה שנשאר אחריהם. ההפרש מול מה "
                 "שהגיע לבנק נובע בעיקר מתזמון: אמזון מעבירה את הכסף כמה ימים אחרי המכירות, כך "
                 "שמכירות של סוף החודש נכנסות בחודש שאחריו. " + (
@@ -8594,9 +8684,12 @@ if _nav == "💰 Cash Forecast":
                                                 _dp_iso("− מכס AGL"), _dp_iso("= אחרי AGL"))
             _R_DEP, _R_CARD, _R_NET = _dp_iso(_DEP), _dp_iso(_CARD), _dp_iso("= נטו לבנק")
             _R_GAP = _dp_iso("הפרש (נטו לבנק − אחרי AGL)")
+            _R_GST = _dp_iso("מזה GST/HST לרשות המסים בקנדה")
             _dp_stmt = _dp_pd.DataFrame(
-                [_st_pot, _st_ship, _st_duty, _st_aft, _st_dep, _st_card, _st_net, _st_gap],
-                index=[_R_POT, _R_SHIP, _R_DUTY, _R_AFT, _R_DEP, _R_CARD, _R_NET, _R_GAP],
+                [_st_pot, _st_ship, _st_duty, _st_aft] + ([_st_gst] if _dp_has_gst else [])
+                + [_st_dep, _st_card, _st_net, _st_gap],
+                index=[_R_POT, _R_SHIP, _R_DUTY, _R_AFT] + ([_R_GST] if _dp_has_gst else [])
+                + [_R_DEP, _R_CARD, _R_NET, _R_GAP],
                 columns=[_dp_iso(f"{_dp_lbl(m)} · {_dp_pnote}") if _dp_partial and m == _dp_last
                          else _dp_lbl(m) for m in _dp_months], dtype=float)
             _DP_TOTAL = "סה״כ"
@@ -8612,6 +8705,8 @@ if _nav == "💰 Cash Forecast":
                 s.loc[_R_POT] = "font-weight:bold;background-color:#f8fff8"
                 s.loc[[_R_SHIP, _R_DUTY]] = "color:#9a3a3a;background-color:#fdf3f3"
                 s.loc[_R_AFT] = "font-weight:bold;background-color:#eef9f0"
+                if _R_GST in df.index:
+                    s.loc[_R_GST] = "font-style:italic;color:#6b6a66"
                 s.loc[_R_NET] = "font-weight:bold;background-color:#f0f4ff"
                 s[_DP_TOTAL] = s[_DP_TOTAL].where(s[_DP_TOTAL] != "", "background-color:#f6f8fa")
                 return s

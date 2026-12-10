@@ -137,8 +137,28 @@ if marketplace in {UK, DE, FR, ES, IT, NL, BE, PL, SE, IE}:
 
 ### ז. Dedup hash
 ```python
-hash = MD5(f"{date_str}|{tx_type}|{order_id}|{net_total}|{marketplace}")
+base = f"{date_str}|{tx_type}|{order_id}|{net_total}|{marketplace}"
+# k = מספר ההופעה של אותו base בתוך הקובץ (לפי סדר השורות)
+hash = MD5(base if k == 1 else f"{base}|#{k}")
 ```
+עד 2026-12 ה-hash היה רק ה-base, ולכן שורות זהות באותו קובץ (שני פריטים זהים
+שנשלחו באותו יום באותה הזמנה) נבלעו לשורה אחת — בעיקר בארה״ב, בכל חודש
+בין 2025-01 ל-2026-11. ההופעה הראשונה שומרת את ה-hash הישן, כך שהעלאה חוזרת
+של דוח מוסיפה רק את השורות שחסרו. הייבוא דו-שלבי: `plan_import` מראה מה ייכנס
+(חדשות / משוחזרות / קיימות / מס שיתמלא) לפני ש-`insert_transactions` כותב.
+
+### ח. מס מכירה (sales_tax)
+`sales_tax` = product_sales_tax + shipping/giftwrap/promo credits tax + tax on
+regulatory fee, כפי שהם בדוח. `sales_tax_src` = `report` (מהדוח) או `estimate`
+(שורות קנדה שנשמרו לפני שהעמודה קיימת: residual פחות דמי משלוח, מיגרציה
+`migr_tx_ca_tax_est_v1`). העלאה חוזרת של דוח מחליפה הערכה בערך המדויק.
+
+קנדה: אמזון מעבירה למוכר את ה-GST/HST בתוך net_total ומנכה רק את המס המחוזי
+(withheld_tax). לכן `TAX_OWED_SQL` = sales_tax + withheld_tax בשורות CA, ועוד
+ה-HST ששולם על חשבוניות הפרסום בקנדה (עמודת other, ≤ 0, מקוזז כ-ITC).
+`NET_EX_TAX_SQL` = net_total − המס הזה — זה מה שה-P&L וה-Monthly Summary מציגים
+כהכנסה. ב-Cash Forecast / Amazon Deposits הכסף נשאר (הוא מגיע לבנק) ומוצג
+בשורת "מזה GST/HST". בארה״ב ובבריטניה sales_tax + withheld ≈ 0 (המס מנוכה).
 
 ---
 
@@ -181,25 +201,15 @@ def sync_amazon_to_cashflow(year, conn, monthly_data_row_names):
 
 ---
 
-## 5. FX Rates — ערכי ברירת מחדל
+## 5. FX Rates — מקור אחד (db/fx.py)
 
-```python
-DEFAULT_FX = {
-    "USD": 1.0,
-    "CAD": 0.73,
-    "GBP": 1.27,
-    "EUR": 1.08,
-    "AUD": 0.65,
-    "JPY": 0.0067,
-    "MXN": 0.058,
-    "BRL": 0.20,
-    "SEK": 0.096,
-    "PLN": 0.25,
-    "INR": 0.012,
-    "CZK": 0.044,
-    "DKK": 0.145,
-}
-```
+מאז 2026-12 כל המסכים ממירים דרך `db/fx.py`: ממוצע חודשי של שער הייחוס של
+ה-ECB (api.frankfurter.dev, בלי מפתח), נשמר ב-`monthly_fx_rates` כ-USD ליחידה.
+סכום מומר לפי ממוצע החודש שלו; חודש עתידי (תחזית) משתמש בחודש האחרון.
+רענון ברקע כל 6 שעות לכל תהליך, וכפתור רענון ב-Inventory → Upload Data.
+`fx_rates` (יחידות מקומיות לדולר) נשאר רק כגיבוי למטבע שה-ECB לא מצטט.
+ILS לא נשמר שם: שער השקל של התחזית הוא ההגדרה `usd_nis` של ה-Cash Forecast,
+והיתרות הפותחות וסיכומי החשבונות משתמשים בה.
 
 ---
 
@@ -350,11 +360,12 @@ Debt     = חוב שנגבה
 
 ### 8.3 Sellerboard vs App — פער בנובמבר
 ```
-Sellerboard משתמש ב-settlement date (SP-API Finance API)
-App משתמש ב-transaction date (עמודת date/time בדוח)
+Sellerboard משייך לפי תאריך ההזמנה (היחידות שלו תואמות בדיוק את All Orders),
+לא לפי settlement date. האפליקציה משייכת לפי תאריך העסקה בדוח (משלוח / החזר).
 
-הזמנות 1-2 דצמבר מופיעות ב-Sellerboard תחת נובמבר (settlement period)
-→ פער של ~$10K בנובמבר הוא נורמלי ולא באג
+גשר נובמבר 2026 נסגר כמעט לאפס. רכיבי הפער: תזמון BF/CM, GST/HST של קנדה שנספר
+כהכנסה (תוקן), HST על פרסום בקנדה, שערי מטבע (תוקן — ECB חודשי),
+ובאג ה-dedup (תוקן — ראו 3ז).
 ```
 
 ### 8.4 SE — 20% gap

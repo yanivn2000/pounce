@@ -63,6 +63,13 @@ def get_change_attribution(marketplace: str = None,
             ORDER BY snapshot_date {order} LIMIT 1
         """, (camp, mkt, pl_short, ref_date)).fetchone()
 
+    # total_profit is stored in the marketplace's currency (performance.py); the
+    # scoreboard is in USD — convert each snapshot at its month's ECB average.
+    from db.fx import Rates, MP_TO_CURRENCY
+    rates = Rates(conn)
+    _usd = lambda amt, mkt, snap: rates.to_usd(
+        amt, MP_TO_CURRENCY.get(str(mkt or "").lower(), "USD"), str(snap)[:7])
+
     rows = []
     for ch in changes:
         pl_short  = _PL_LONG_TO_SHORT.get(ch["placement_type"], ch["placement_type"])
@@ -76,10 +83,10 @@ def get_change_attribution(marketplace: str = None,
         p2_prelim = _perf(camp, mkt, pl_short, ">=", day_after, "ASC")    # any post
         days_since = (today - _to_date(cdate)).days
 
-        profit_p1 = float(p1["total_profit"]) if p1 else None
+        profit_p1 = _usd(float(p1["total_profit"]), mkt, p1["snapshot_date"]) if p1 else None
         settled   = p2_clean is not None
         p2        = p2_clean or p2_prelim
-        profit_p2 = float(p2["total_profit"]) if p2 else None
+        profit_p2 = _usd(float(p2["total_profit"]), mkt, p2["snapshot_date"]) if p2 else None
 
         monthly_delta = (profit_p2 - profit_p1) \
             if (profit_p1 is not None and profit_p2 is not None) else None

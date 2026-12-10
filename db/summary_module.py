@@ -74,16 +74,6 @@ _TRANSFER_TYPES = [
 ]
 _TRANSFER_IN = "','".join(_TRANSFER_TYPES)
 
-# Currency → marketplace key used in fx_rates (rate = local units per 1 USD)
-_CURRENCY_TO_MP = {
-    "USD": "amazon.com",   "CAD": "amazon.ca",
-    "GBP": "amazon.co.uk", "EUR": "amazon.de",
-    "AUD": "amazon.com.au", "SEK": "amazon.se",
-    "PLN": "amazon.pl",    "MXN": "amazon.com.mx",
-    "BRL": "amazon.com.br",
-}
-
-
 # ── Cache table ───────────────────────────────────────────────────────────────
 
 def init_summary_table(conn):
@@ -136,18 +126,16 @@ def save_summary(conn, ym, mps, stats: dict, summary_text: str, model: str):
 
 
 # ── FX ────────────────────────────────────────────────────────────────────────
+# One source for every screen: the ECB monthly average of the amount's month
+# (db/fx.py).
 
-def _load_fx(conn) -> dict:
-    return {r[0]: r[1] for r in conn.execute(
-        "SELECT marketplace, rate FROM fx_rates").fetchall()}
+def _load_fx(conn):
+    from db.fx import Rates
+    return Rates(conn)
 
 
-def _to_usd(amount, currency, fx) -> float:
-    mp = _CURRENCY_TO_MP.get(currency)
-    rate = fx.get(mp) if mp else None
-    if rate:
-        return amount / rate
-    return amount  # unknown currency — pass through
+def _to_usd(amount, currency, fx, when=None) -> float:
+    return fx.to_usd(amount, currency or "USD", when)
 
 
 # ── Period totals ─────────────────────────────────────────────────────────────
@@ -170,13 +158,17 @@ def all_marketplaces(conn) -> list[str]:
 
 
 def _period_totals(conn, year, month_name, mps, fx) -> dict:
-    """USD totals for one month across the selected marketplaces."""
+    """USD totals for one month across the selected marketplaces. Money columns
+    leave out Canada's GST/HST (owed to CRA, not income — amazon_module.TAX_OWED_SQL):
+    net payout, refunds and advertising are computed on net_total − tax owed."""
+    from db.amazon_module import NET_EX_TAX_SQL
     ph = ",".join("?" * len(mps))
+    when = (year, month_name)
 
     def usd_sum(sql, extra_params=()):
         rows = conn.execute(
             sql, [year, month_name, *extra_params, *mps]).fetchall()
-        return sum(_to_usd(float(r[1] or 0), r[0], fx) for r in rows)
+        return sum(_to_usd(float(r[1] or 0), r[0], fx, when) for r in rows)
 
     base = (f"FROM amazon_transactions "
             f"WHERE year=? AND month=? {{extra}} AND marketplace IN ({ph}) "
@@ -184,13 +176,14 @@ def _period_totals(conn, year, month_name, mps, fx) -> dict:
 
     sales = usd_sum("SELECT currency,SUM(gross_sales) " +
                     base.format(extra="AND tx_type='Order'"))
-    net_orders = usd_sum("SELECT currency,SUM(net_total) " +
+    net_orders = usd_sum(f"SELECT currency,SUM({NET_EX_TAX_SQL}) " +
                          base.format(extra="AND tx_type='Order'"))
     fees = usd_sum("SELECT currency,SUM(ABS(amazon_fees)) " +
                    base.format(extra="AND tx_type='Order'"))
-    refunds = usd_sum("SELECT currency,SUM(ABS(net_total)) " +
+    # sum, then size: a CA refund row can net positive once its tax is taken out
+    refunds = usd_sum(f"SELECT currency,ABS(SUM({NET_EX_TAX_SQL})) " +
                       base.format(extra="AND tx_type='Refund'"))
-    advertising = usd_sum("SELECT currency,SUM(ABS(net_total)) " +
+    advertising = usd_sum(f"SELECT currency,SUM(ABS({NET_EX_TAX_SQL})) " +
                           base.format(extra=f"AND tx_type='Service Fee' AND {_ADV_PRED}"))
     storage = usd_sum("SELECT currency,SUM(ABS(net_total)) " +
                       base.format(extra=f"AND {_STORAGE_PRED}"))
@@ -199,11 +192,13 @@ def _period_totals(conn, year, month_name, mps, fx) -> dict:
     coupons = usd_sum("SELECT currency,SUM(ABS(net_total)) " +
                       base.format(extra=("AND tx_type='Service Fee' "
                                          "AND LOWER(product_details) LIKE '%coupon%'")))
-    # Net payout = everything Amazon actually pays out (excl. bank transfers)
-    net_payout = usd_sum("SELECT currency,SUM(net_total) " +
+    # Net payout = everything Amazon pays out (excl. bank transfers), minus the
+    # GST/HST in it that belongs to CRA
+    net_payout = usd_sum(f"SELECT currency,SUM({NET_EX_TAX_SQL}) " +
                          base.format(extra=f"AND tx_type NOT IN ('{_TRANSFER_IN}')"))
+    # Orders, not Order rows: Amazon prints one row per shipped item/unit
     orders_cnt = conn.execute(
-        f"SELECT COUNT(*) FROM amazon_transactions "
+        f"SELECT COUNT(DISTINCT order_id) FROM amazon_transactions "
         f"WHERE year=? AND month=? AND tx_type='Order' AND marketplace IN ({ph})",
         [year, month_name, *mps]).fetchone()[0]
 
@@ -236,16 +231,21 @@ def _cogs_for_month(conn, year, month_name, mps, fx) -> float:
     if not sb:
         return 0.0
     ph = ",".join("?" * len(mps))
+    ym = f"{int(year)}-{MONTHS.index(month_name) + 1:02d}"
+    # Each order once, in the month of its first Order row: joining every Order
+    # row counted an order's units once per row (Amazon prints a row per shipped
+    # item/unit), inflating units ~5-15%.
     try:
         rows = conn.execute(f"""
             SELECT o.asin, SUM(o.quantity) AS units
-            FROM amazon_transactions at
-            JOIN orders o ON o.order_id = at.order_id
-            WHERE at.year=? AND at.month=? AND at.tx_type='Order'
-              AND at.marketplace IN ({ph})
-              AND o.order_status NOT IN ('Cancelled','Pending')
+            FROM (SELECT order_id FROM amazon_transactions
+                  WHERE tx_type='Order' AND marketplace IN ({ph})
+                    AND COALESCE(order_id,'') NOT IN ('','---')
+                  GROUP BY order_id HAVING substr(MIN(tx_date),1,7) = ?) t
+            JOIN orders o ON o.order_id = t.order_id
+            WHERE o.order_status NOT IN ('Cancelled','Pending')
             GROUP BY o.asin
-        """, [year, month_name, *mps]).fetchall()
+        """, [*mps, ym]).fetchall()
     except Exception:
         return 0.0
     total = 0.0
@@ -302,7 +302,7 @@ def _orders_by_asin_detailed(conn, start, end, fx) -> dict:
     for asin, ccy, mp, units, rev, cnt, sku, title in rows:
         d = out.setdefault(asin, {"sales": 0.0, "units": 0, "orders": 0,
                                   "title": "", "sku": "", "by_mp": {}})
-        usd = _to_usd(float(rev or 0), ccy, fx)
+        usd = _to_usd(float(rev or 0), ccy, fx, start)   # one-month window
         d["sales"] += usd
         d["units"] += int(units or 0)
         d["orders"] += int(cnt or 0)

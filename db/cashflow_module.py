@@ -6,22 +6,27 @@ from __future__ import annotations
 import streamlit as st
 
 from db.database import get_conn as _get_conn_cf
+from db import fx as _fx
 
 
 def _amztx_fp() -> tuple:
-    """Change token for amazon_transactions — bumps on insert/delete/value
-    change so cached transaction aggregates refresh immediately."""
+    """Change token for amazon_transactions + exchange rates — bumps on
+    insert/delete/value change (a tax backfill changes only sales_tax/withheld_tax)
+    and on any rate change, so cached aggregates refresh immediately."""
     conn = _get_conn_cf()
     try:
         r = conn.execute(
             "SELECT COUNT(*), COALESCE(MAX(rowid),0), "
-            "COALESCE(SUM(net_total),0), COALESCE(SUM(gross_sales),0) "
+            "COALESCE(SUM(net_total),0), COALESCE(SUM(gross_sales),0), "
+            "COALESCE(SUM(sales_tax),0), COALESCE(SUM(withheld_tax),0) "
             "FROM amazon_transactions"
         ).fetchone()
         return (int(r[0] or 0), int(r[1] or 0),
-                round(float(r[2] or 0), 2), round(float(r[3] or 0), 2))
+                round(float(r[2] or 0), 2), round(float(r[3] or 0), 2),
+                round(float(r[4] or 0), 2), round(float(r[5] or 0), 2),
+                _fx.fingerprint(conn))
     except Exception:
-        return (0, 0, 0.0, 0.0)
+        return (0, 0, 0.0, 0.0, 0.0, 0.0, None)
     finally:
         conn.close()
 
@@ -338,6 +343,7 @@ def get_amazon_monthly_net(conn, year: int, usd_nis: float,
 def _amazon_monthly_net_cached(year: int, usd_nis: float,
                                exclude_agl: bool, fp: tuple) -> dict[int, float]:
     conn = _get_conn_cf()
+    rates = _fx.Rates(conn)
     tt = "','".join(_TRANSFER_TYPES)
 
     # Base net (includes AGL deductions)
@@ -351,7 +357,7 @@ def _amazon_monthly_net_cached(year: int, usd_nis: float,
         if month_name not in MONTHS:
             continue
         idx = MONTHS.index(month_name) + 1
-        usd = _to_usd(float(val or 0), currency or "USD", usd_nis)
+        usd = _to_usd(float(val or 0), currency or "USD", usd_nis, rates, (year, idx))
         result[idx] = result.get(idx, 0.0) + usd
 
     if exclude_agl:
@@ -369,7 +375,7 @@ def _amazon_monthly_net_cached(year: int, usd_nis: float,
             if month_name not in MONTHS:
                 continue
             idx = MONTHS.index(month_name) + 1
-            usd = _to_usd(float(val or 0), currency or "USD", usd_nis)
+            usd = _to_usd(float(val or 0), currency or "USD", usd_nis, rates, (year, idx))
             result[idx] = result.get(idx, 0.0) + usd  # add back
 
     conn.close()
@@ -387,6 +393,7 @@ def get_agl_monthly(usd_nis: float) -> dict[str, dict[str, float]]:
 @st.cache_data(ttl=300, show_spinner=False)
 def _agl_monthly_cached(usd_nis: float, fp: tuple) -> dict[str, dict[str, float]]:
     conn = _get_conn_cf()
+    rates = _fx.Rates(conn)
     tt = "','".join(_TRANSFER_TYPES)
     agl_ph = ",".join("?" * len(_AGL_PRODUCT_DETAILS))
     rows = conn.execute(
@@ -404,7 +411,7 @@ def _agl_monthly_cached(usd_nis: float, fp: tuple) -> dict[str, dict[str, float]
         ym = f"{int(year)}-{MONTHS.index(month_name) + 1:02d}"
         slot = out.setdefault(ym, {"ship": 0.0, "duty": 0.0})
         slot["ship" if detail == _AGL_SHIPPING else "duty"] += _to_usd(
-            float(val or 0), currency or "USD", usd_nis)
+            float(val or 0), currency or "USD", usd_nis, rates, ym)
     return out
 
 
@@ -433,21 +440,63 @@ def _amazon_deposits_cached(usd_nis: float, fp: tuple):
         "SELECT tx_date, marketplace, currency, tx_type, -net_total AS amount "
         f"FROM amazon_transactions WHERE tx_type IN ({ph}) AND net_total <> 0 "
         "ORDER BY tx_date", conn, params=list(_TRANSFER_TYPES))
+    rates = _fx.Rates(conn)
     conn.close()
     df["kind"] = ["card" if t in _DEBT_TYPES else "deposit" for t in df["tx_type"]]
-    df["usd"] = [_to_usd(float(a), c or "USD", usd_nis) for a, c in zip(df["amount"], df["currency"])]
+    df["usd"] = [_to_usd(float(a), c or "USD", usd_nis, rates, d)
+                 for a, c, d in zip(df["amount"], df["currency"], df["tx_date"])]
     return df.drop(columns="tx_type")
 
 
 
-def _to_usd(amount: float, currency: str, usd_nis: float) -> float:
+def get_sales_tax_owed_monthly(usd_nis: float) -> dict[str, dict]:
+    """{'YYYY-MM': {"collected", "ads_itc", "owed", "estimated"}} in USD — Canada's
+    GST/HST inside the Amazon potential (amazon_module.TAX_OWED_SQL): collected =
+    GST/HST Amazon paid out with the sales (owed to CRA), ads_itc = HST paid on CA ad
+    invoices (≤ 0, claimable back), owed = collected + ads_itc. Keyed by the report's
+    month, like the potential. estimated = share of the collected part that is an
+    estimate (rows stored before the tax column existed)."""
+    return _sales_tax_owed_cached(usd_nis, _amztx_fp())
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _sales_tax_owed_cached(usd_nis: float, fp: tuple) -> dict[str, dict]:
+    from db.amazon_module import TAX_COLLECTED_SQL, TAX_AD_ITC_SQL
+    conn = _get_conn_cf()
+    try:
+        rows = conn.execute(
+            f"SELECT substr(tx_date, 1, 7), currency, SUM({TAX_COLLECTED_SQL}), "
+            f"SUM({TAX_AD_ITC_SQL}), "
+            f"SUM(CASE WHEN sales_tax_src = 'estimate' THEN {TAX_COLLECTED_SQL} ELSE 0 END) "
+            "FROM amazon_transactions WHERE marketplace = 'CA' GROUP BY 1, 2").fetchall()
+        rates = _fx.Rates(conn)
+    except Exception:
+        conn.close()
+        return {}
+    conn.close()
+    out: dict[str, dict] = {}
+    for ym, cur, coll, itc, est in rows:
+        if not ym:
+            continue
+        d = out.setdefault(ym, {"collected": 0.0, "ads_itc": 0.0, "est": 0.0})
+        d["collected"] += _to_usd(float(coll or 0), cur or "USD", usd_nis, rates, ym)
+        d["ads_itc"] += _to_usd(float(itc or 0), cur or "USD", usd_nis, rates, ym)
+        d["est"] += _to_usd(float(est or 0), cur or "USD", usd_nis, rates, ym)
+    for d in out.values():
+        d["owed"] = d["collected"] + d["ads_itc"]
+        d["estimated"] = (d.pop("est") / d["collected"]) if d["collected"] else 0.0
+    return out
+
+
+def _to_usd(amount: float, currency: str, usd_nis: float,
+            rates: "_fx.Rates", when=None) -> float:
+    """ILS at the owner's own USD/NIS setting; every other currency at the ECB
+    monthly average of `when` (db/fx.py — the one source all screens use)."""
     if currency in ("USD", ""):
         return amount
     if currency == "ILS":
         return amount / usd_nis if usd_nis else 0.0
-    _ROUGH = {"EUR": 1.08, "GBP": 1.27, "CAD": 0.74, "AUD": 0.65,
-              "SEK": 0.095, "PLN": 0.25, "MXN": 0.058, "BRL": 0.20}
-    return amount * _ROUGH.get(currency, 1.0)
+    return rates.to_usd(amount, currency, when)
 
 
 # ── Forecast engine ───────────────────────────────────────────────────────────
@@ -696,6 +745,7 @@ def _monthly_gross_sales_cached(year: int, usd_nis: float, fp: tuple) -> dict[in
             "WHERE year=? AND gross_sales > 0 GROUP BY month, currency",
             [year]
         ).fetchall()
+        rates = _fx.Rates(conn)
     except Exception:
         conn.close()
         return {}
@@ -705,7 +755,7 @@ def _monthly_gross_sales_cached(year: int, usd_nis: float, fp: tuple) -> dict[in
         if month_name not in MONTHS:
             continue
         idx = MONTHS.index(month_name) + 1
-        usd = _to_usd(float(val or 0), currency or "USD", usd_nis)
+        usd = _to_usd(float(val or 0), currency or "USD", usd_nis, rates, (year, idx))
         result[idx] = result.get(idx, 0.0) + usd
     return result
 
