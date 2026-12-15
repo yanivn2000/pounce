@@ -94,7 +94,7 @@ from db.returns import (
     import_returns_csv, get_return_rate_report, get_returns_date_range,
     get_return_country_breakdown, get_available_countries, clear_all_returns,
     COUNTRY_FLAG, MARKETPLACE_TO_COUNTRY,
-    get_return_period_context, get_returns_coverage,
+    get_return_period_context, get_returns_coverage, get_breakage_report,
 )
 
 init_db()
@@ -3601,6 +3601,12 @@ if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
         end_date=str(_ret_end),
     )
     _ret_missing = _ret_ctx["missing_regions"]
+    _brk = get_breakage_report(
+        region=_ret_region_filter if _ret_region_filter != "All" else None,
+        country=_ret_country,
+        start_date=str(_ret_start),
+        end_date=str(_ret_end),
+    )
 
     if _ret_report.empty:
         if not _ret_ctx["returns_stored"]:
@@ -3750,6 +3756,194 @@ if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
             mime="text/csv",
             key="ret_dl_btn",
         )
+
+        # ── Breakage ──────────────────────────────────────────────────────
+        st.divider()
+        st.markdown("### 💔 Breakage")
+        _brk_rate = _brk["rate"]
+        _brk_nb_pct = (_brk["not_back"] / _brk["returns"] * 100) if _brk["returns"] else 0.0
+        _bk1, _bk2, _bk3, _ = st.columns([1, 1, 1, 2])
+        _bk1.metric("💔 Arrived Damaged", f"{_brk['damaged']:,}",
+                    help="Returns where the customer said the item arrived damaged (Amazon reason "
+                         f"codes DAMAGED_BY_FC {_brk['damaged_fc']:,} · DAMAGED_BY_CARRIER "
+                         f"{_brk['damaged_carrier']:,}). It's the customer's word — Amazon doesn't "
+                         "check it, and the code doesn't prove who caused the damage.")
+        _bk2.metric("Breakage Rate",
+                    f"{_brk_rate:.2f}%" if _brk_rate is not None else "—",
+                    help="Arrived Damaged ÷ Units Sold, for the same orders. Approximate: it "
+                         "includes cosmetic and gift-box damage, and leaves out breakage reported "
+                         "under other reasons and refunds where nothing was sent back.")
+        _bk3.metric("Not Back to Stock", f"{_brk['not_back']:,} ({_brk_nb_pct:.0f}%)",
+                    help="Returns that didn't go back to sellable stock (% of returns). "
+                         "Not a breakage count — see the note below.")
+        st.caption(
+            "**Not back to stock ≠ broken.** Amazon's *CUSTOMER_DAMAGED* grade also covers opened "
+            "packaging, and fulfillment centers differ in how strictly they grade change-of-mind "
+            "returns — so the unsellable count can run well above the damage customers report. "
+            "The breakage rate counts only “arrived damaged” returns."
+            + (f" {_brk['broken_comments']:,} of these returns have a comment saying broken, "
+               f"cracked or chipped; {_brk['damaged_with_comment']:,} of the {_brk['damaged']:,} "
+               "“arrived damaged” returns carry any comment at all."
+               if _brk["returns"] else ""))
+
+        _bkl, _bkr = st.columns([1, 1])
+        with _bkl:
+            st.markdown("**Where the returned units went**")
+            if _brk["outcomes"].empty:
+                st.caption("No returns from these orders.")
+            else:
+                st.dataframe(
+                    _brk["outcomes"], hide_index=True, use_container_width=True,
+                    column_config={
+                        "Outcome":      st.column_config.TextColumn("Outcome", width=280),
+                        "Units":        st.column_config.NumberColumn("Units", format="%d", width=70),
+                        "% of Returns": st.column_config.NumberColumn("% of Returns", format="%.1f%%", width=100),
+                    })
+        with _bkr:
+            st.markdown("**Breakage by country sold in**")
+            if not _brk["by_country"].empty:
+                st.dataframe(
+                    _brk["by_country"], hide_index=True, use_container_width=True,
+                    column_config={
+                        "Country":         st.column_config.TextColumn("Country", width=80),
+                        "Units Sold":      st.column_config.NumberColumn("Units Sold", format="%d", width=90),
+                        "Arrived Damaged": st.column_config.NumberColumn("Arrived Damaged", format="%d", width=120),
+                        "Breakage %":      st.column_config.NumberColumn("Breakage %", format="%.2f%%", width=95),
+                    })
+
+        st.markdown("**Breakage by product**")
+        _brk_min = st.number_input(
+            "Min units sold", min_value=0, value=100, step=50, key="brk_min_units",
+            help="Hide products that sold fewer units than this in the period — with few sales "
+                 "one damaged return swings the rate wildly.")
+        _brk_asin = _brk["by_asin"]
+        if not _brk_asin.empty:
+            _brk_asin = _brk_asin[_brk_asin["Units Sold"] >= _brk_min].copy()
+        if _brk_asin.empty:
+            st.info("No product sold that many units in this period.")
+        else:
+            _brk_asin.insert(0, "Image", _brk_asin["ASIN"].map(_ret_img_map).fillna(""))
+
+            def _brk_x_color(v):
+                if v is None or not isinstance(v, (int, float)) or pd.isna(v):
+                    return "color: #888"
+                if v >= 2:
+                    return "color: #e05252; font-weight: 700"
+                if v >= 1.5:
+                    return "color: #e09c52; font-weight: 600"
+                return ""
+
+            st.dataframe(
+                _brk_asin.style.apply(
+                    lambda _col: [_brk_x_color(_v) for _v in _col]
+                    if _col.name == "× Average" else [""] * len(_col),
+                    axis=0,
+                ),
+                use_container_width=True,
+                hide_index=True,
+                height=min(500, 38 + 35 * len(_brk_asin)),
+                column_config={
+                    "Image":             st.column_config.ImageColumn("", width=55),
+                    "ASIN":              st.column_config.TextColumn("ASIN", width=110),
+                    "Product":           st.column_config.TextColumn("Product", width=220),
+                    "Units Sold":        st.column_config.NumberColumn("Units Sold", format="%d", width=90),
+                    "Arrived Damaged":   st.column_config.NumberColumn("Arrived Damaged", format="%d", width=120,
+                                         help="Returns with an “arrived damaged” reason "
+                                              "(DAMAGED_BY_FC / DAMAGED_BY_CARRIER)."),
+                    "Breakage %":        st.column_config.NumberColumn("Breakage %", format="%.2f%%", width=95,
+                                         help="Arrived Damaged ÷ Units Sold."),
+                    "× Average":         st.column_config.NumberColumn("× Average", format="%.1f×", width=90,
+                                         help="This product's breakage rate ÷ the rate of everything "
+                                              "in the filters. 🔴 ≥ 2× · 🟠 ≥ 1.5×"),
+                    "Returns":           st.column_config.NumberColumn("Returns", format="%d", width=75),
+                    "Not Back to Stock": st.column_config.NumberColumn("Not Back to Stock", format="%d", width=130),
+                },
+            )
+
+    # ── Breakage: action lists — every uploaded return in the Region/Country
+    #    scope, whatever the dates, so they show even when the period is empty
+    if _ret_ctx["returns_stored"]:
+        if _ret_report.empty:
+            st.divider()
+            st.markdown("### 💔 Breakage")
+        _brk_scope = f"{_ret_region_filter}_{_ret_country or 'All'}_{date.today()}"
+        _brk_n = lambda n: f"{n:,} unit{'' if n == 1 else 's'}"
+        st.markdown("**To act on** — every uploaded return for the Region / Country above, "
+                    "whatever the dates")
+        _brk_rb = _brk["restocked_broken"]
+        with st.expander(f"🔁 Put back on sale although reported damaged — "
+                         f"{_brk_n(_brk['restocked_broken_units'])}", expanded=False):
+            if _brk_rb.empty:
+                st.caption("None.")
+            else:
+                st.caption(
+                    "Amazon graded these **SELLABLE** and returned them to sellable stock, although the "
+                    "customer chose a “damaged” reason or wrote that the item was broken. Rows whose "
+                    "comment says broken come first; the others may well be fine (a scuffed gift box, a "
+                    "mark on the print). **Sold In** is the country of the order. **Sold Again** — the "
+                    "same unit (LPN) was later returned by another customer, so it was sold again.")
+                st.dataframe(
+                    _brk_rb, hide_index=True, use_container_width=True,
+                    column_config={
+                        "Return Date":     st.column_config.TextColumn("Return Date", width=95),
+                        "Sold In":         st.column_config.TextColumn("Sold In", width=70),
+                        "ASIN":            st.column_config.TextColumn("ASIN", width=105),
+                        "Product":         st.column_config.TextColumn("Product", width=180),
+                        "LPN":             st.column_config.TextColumn("LPN", width=125),
+                        "Customer Reason": st.column_config.TextColumn("Customer Reason", width=150),
+                        "Comment":         st.column_config.TextColumn("Comment", width=320),
+                        "Flagged Because": st.column_config.TextColumn("Flagged Because", width=170),
+                        "Sold Again":      st.column_config.TextColumn("Sold Again", width=240),
+                        "Units":           st.column_config.NumberColumn("Units", format="%d", width=60),
+                    })
+                st.download_button(
+                    "⬇️ Download CSV", data=_brk_rb.to_csv(index=False),
+                    file_name=f"returns_damaged_back_on_sale_{_brk_scope}.csv",
+                    mime="text/csv", key="brk_rb_dl")
+
+        _brk_uf = _brk["unfulfillable"]
+        with st.expander(f"📦 Kept as unfulfillable inventory on return — {_brk_n(_brk['unfulfillable_units'])}, "
+                         f"{_brk['unfulfillable_recent_units']:,} in the last 30 days",
+                         expanded=False):
+            if _brk_uf.empty:
+                st.caption("None.")
+            else:
+                _brk_uf_by = (_brk_uf.groupby("Held At")["Units"].sum()
+                              .sort_values(ascending=False))
+                st.caption(
+                    "Amazon graded these unsellable and kept them as **unfulfillable inventory** when "
+                    "they came back (the ones it donated or disposed of straight away aren't listed — "
+                    "nothing is left to remove). The returns report records only that moment — it "
+                    "never shows a later removal or disposal. Amazon gives about 30 days to order a removal of a "
+                    "Defective / Customer Damaged return; after that its automated unfulfillable "
+                    "settings apply, so units older than that are most likely gone (newest first; see "
+                    "*Days Since Return*). Check *Inventory → Manage FBA Inventory → Unfulfillable* "
+                    "for what is really still there. A removal order brings a unit back to inspect; "
+                    "keep its LPN if you contest the grade. **Sold In** is the country of the order. "
+                    "**Held At** is the fulfillment center's country as read from its code (Slovak and "
+                    "Czech FCs show as DE, an EU code Pounce doesn't know defaults to DE) — under "
+                    "Pan-European FBA the unit may sit in another marketplace's stock, so look it up "
+                    "by LPN.  \n"
+                    + "Held at: " + " · ".join(f"{_k} {int(_v):,}" for _k, _v in _brk_uf_by.items()))
+                st.dataframe(
+                    _brk_uf, hide_index=True, use_container_width=True,
+                    column_config={
+                        "Sold In":           st.column_config.TextColumn("Sold In", width=70),
+                        "Held At":           st.column_config.TextColumn("Held At", width=75),
+                        "Return Date":       st.column_config.TextColumn("Return Date", width=95),
+                        "Days Since Return": st.column_config.NumberColumn("Days Since Return", format="%d", width=130),
+                        "ASIN":              st.column_config.TextColumn("ASIN", width=105),
+                        "Product":           st.column_config.TextColumn("Product", width=200),
+                        "LPN":               st.column_config.TextColumn("LPN", width=125),
+                        "Grade":             st.column_config.TextColumn("Grade", width=140),
+                        "Customer Reason":   st.column_config.TextColumn("Customer Reason", width=170),
+                        "Comment":           st.column_config.TextColumn("Comment", width=300),
+                        "Units":             st.column_config.NumberColumn("Units", format="%d", width=60),
+                    })
+                st.download_button(
+                    "⬇️ Download CSV", data=_brk_uf.to_csv(index=False),
+                    file_name=f"returns_unsellable_on_return_{_brk_scope}.csv",
+                    mime="text/csv", key="brk_uf_dl")
 
 
 # ══════════════════════════════════════════════════════════════════════════════

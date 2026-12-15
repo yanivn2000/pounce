@@ -15,6 +15,11 @@ FC auto-detection
 """
 from __future__ import annotations
 
+import datetime as _dt
+import html
+import re
+from collections import Counter, defaultdict
+
 import pandas as pd
 from .database import get_conn
 
@@ -642,6 +647,288 @@ def get_return_period_context(
         "returns_stored":     returns_stored,
         "orders_to":          orders_to,
         "gaps":               gaps,
+    }
+
+
+# ── Breakage ────────────────────────────────────────────────────────────────
+#
+# The returns report has no "broken" flag. Both signals come from the customer:
+#   reason DAMAGED_BY_FC / DAMAGED_BY_CARRIER — the customer said the item
+#     arrived damaged. The breakage rate counts only these. It's approximate,
+#     in both directions: it includes cosmetic and gift-box damage, and leaves
+#     out breakage reported under other reasons and refunds where nothing was
+#     sent back. (A replacement doesn't hide one: the original still comes back.)
+#   a comment saying broken / cracked / chipped — names the damage, but most
+#     damage returns carry no comment (and Amazon sends none on its own grades).
+# "Not back to sellable stock" is NOT a breakage count: Amazon's
+# CUSTOMER_DAMAGED grade also covers opened packaging, and some FCs grade
+# change-of-mind returns unsellable much more often than others.
+
+DAMAGE_REASONS = frozenset({"DAMAGED_BY_FC", "DAMAGED_BY_CARRIER"})
+
+_BROKEN_RE = re.compile(
+    r"broke|crack|chip|shatter|smash|in pieces|shard"              # en
+    r"|kaputt|zerbroch|gebroch|\bcass[ée\ufffd]e?s?(?![a-z])|bris[ée]|\brott[oa]\b"   # de, fr, it
+    r"|\brot[oa]s?\b|quebrad|\brompi"                                     # es
+    r"|kapot|gebroken|rozbit|st[łl]uczon|p[eę]kni",                      # nl, pl
+    re.I)
+_NOT_BROKEN_RE = re.compile(r"broken engagement|broke up", re.I)
+
+# Where a returned unit ended up, in display order
+OUTCOME_LABEL = {
+    "restocked":     "Back to sellable stock",
+    "unfulfillable": "Graded unsellable, kept as unfulfillable inventory",
+    "reimbursed":    "Reimbursed by Amazon",
+    "donated":       "Donated",
+    "disposed":      "Disposed",
+    "other":         "Other / unknown",
+}
+
+
+def _outcome(disposition: str, status: str) -> str:
+    """Where the unit went, from Amazon's grade (disposition) and status."""
+    d = (disposition or "").strip().upper()
+    s = (status or "").strip().upper()
+    if s == "REIMBURSED":
+        return "reimbursed"
+    if "DONATION" in s:
+        return "donated"
+    if "DISPOSAL" in s:
+        return "disposed"
+    if s == "UNIT RETURNED TO INVENTORY":
+        return "restocked" if d == "SELLABLE" else "unfulfillable"
+    return "restocked" if d == "SELLABLE" else "other"   # e.g. repackaged
+
+
+def _clean_comment(text) -> str:
+    """Customer comment as shown to a person: '' for none (the importer stored
+    pandas NaN as the text 'nan'), HTML entities decoded."""
+    t = str(text or "").strip()
+    if not t or t.lower() == "nan":
+        return ""
+    return html.unescape(t)
+
+
+def says_broken(comment: str) -> bool:
+    return bool(comment) and bool(_BROKEN_RE.search(comment)) \
+        and not _NOT_BROKEN_RE.search(comment)
+
+
+def _flagged(marketplace: str) -> str:
+    c = _country_of(marketplace)
+    return f"{COUNTRY_FLAG.get(c, '')} {c}".strip()
+
+
+def get_breakage_report(
+    region: str | None = None,
+    country: str | None = None,
+    start_date: str | None = None,
+    end_date:   str | None = None,
+) -> dict:
+    """
+    Breakage for orders PLACED in the period — the same basis as the
+    return-rate report (returns of those orders, by the order's marketplace):
+
+      units_sold, returns, damaged (DAMAGED_BY_* reason), damaged_fc,
+      damaged_carrier, damaged_with_comment, broken_comments (comment says
+      broken), rate (damaged ÷ units sold, %; None without sales), not_back
+      (returns that didn't go back to sellable stock)
+      outcomes    — DataFrame: where the returned units went
+      by_country  — DataFrame: breakage per country sold in
+      by_asin     — DataFrame: breakage per ASIN (every ASIN sold or returned)
+
+    Two action lists cover EVERY uploaded return in the Region/Country scope,
+    whatever the dates — they're about units, not a rate, and an order-date
+    window would drop units returned from orders placed before it:
+      restocked_broken — returns graded sellable and put back on sale although
+                         the customer said damaged / the comment says broken,
+                         with any later return of the same unit (same LPN,
+                         another order): it was sold again.
+      unfulfillable    — returns Amazon graded unsellable and KEPT as
+                         unfulfillable inventory (not the ones it donated,
+                         disposed of or reimbursed straight away). That's the
+                         status when the unit came back: the report never
+                         records a later removal or disposal, and units not
+                         removed within about 30 days are usually disposed
+                         of. Newest first, with Days Since Return;
+                         unfulfillable_recent_units = those returned in the
+                         last 30 days. Held At = the FC's country as read
+                         from its code (_fc_to_marketplace), a best guess.
+    Both lists are scoped like the rest of the tab, by the order's marketplace
+    (the return's own when the order isn't uploaded), and carry a Units column.
+    """
+    conn = get_conn()
+    mkts = _scope_marketplaces(conn, region, country)
+    match, match_params = _order_match(mkts, start_date, end_date)
+    rows = conn.execute(f"""
+        SELECT r.return_date, r.order_id, UPPER(TRIM(r.asin)) AS asin, r.title,
+               r.quantity AS qty, UPPER(TRIM(COALESCE(r.reason,''))) AS reason,
+               UPPER(TRIM(COALESCE(r.disposition,''))) AS disposition,
+               COALESCE(r.status,'') AS status, r.customer_comments AS comments,
+               r.license_plate_number AS lpn, r.marketplace AS held_mkt,
+               {match} AS cohort_mkt,
+               (SELECT o.marketplace FROM orders o WHERE o.order_id = r.order_id LIMIT 1) AS order_mkt
+        FROM amazon_returns r
+    """, match_params).fetchall()
+    sold_asin = _units_sold(conn, mkts, start_date, end_date, "UPPER(TRIM(asin))")
+    sold_mkt  = _units_sold(conn, mkts, start_date, end_date, "marketplace")
+    conn.close()
+
+    # Every return of every unit, to see whether a restocked unit sold again
+    # and came back. 'nan' is the importer's stand-in for a missing LPN.
+    def _lpn(v) -> str:
+        v = str(v or "").strip()
+        return "" if v.lower() == "nan" else v
+    lpn_hist: dict[str, list] = defaultdict(list)
+    for r in rows:
+        if _lpn(r["lpn"]):
+            lpn_hist[_lpn(r["lpn"])].append(r)
+
+    in_scope = set(mkts)
+    outcomes: Counter = Counter()
+    by_asin: dict[str, dict] = defaultdict(lambda: {
+        "title": "", "returns": 0, "damaged": 0, "not_back": 0})
+    dmg_mkt: Counter = Counter()
+    restocked_broken, unfulfillable = [], []
+    damaged = damaged_fc = damaged_carrier = damaged_with_comment = 0
+    broken_comments = n_returns = 0
+    today = _dt.date.today()
+
+    for r in rows:
+        q       = int(r["qty"] or 0)
+        reason  = r["reason"]
+        comment = _clean_comment(r["comments"])
+        is_dmg  = reason in DAMAGE_REASONS
+        is_brk  = says_broken(comment)
+        out     = _outcome(r["disposition"], r["status"])
+        lpn     = _lpn(r["lpn"])
+
+        if r["cohort_mkt"] is not None:                 # the period's numbers
+            n_returns += q
+            outcomes[out] += q
+            d = by_asin[r["asin"]]
+            d["title"] = d["title"] or (r["title"] or "")
+            d["returns"] += q
+            if out != "restocked":
+                d["not_back"] += q
+            if is_dmg:
+                damaged += q
+                damaged_fc += q if reason == "DAMAGED_BY_FC" else 0
+                damaged_carrier += q if reason == "DAMAGED_BY_CARRIER" else 0
+                damaged_with_comment += q if comment else 0
+                d["damaged"] += q
+                dmg_mkt[r["cohort_mkt"]] += q
+            if is_brk:
+                broken_comments += q
+
+        sold_in = r["order_mkt"] or r["held_mkt"]
+        if out == "restocked" and (is_dmg or is_brk) and sold_in in in_scope:
+            later = sorted(
+                (h for h in lpn_hist.get(lpn, [])
+                 if h["order_id"] != r["order_id"] and (h["return_date"] or "") > (r["return_date"] or "")),
+                key=lambda h: h["return_date"] or "")
+            restocked_broken.append({
+                "Return Date":     (r["return_date"] or "")[:10],
+                "Sold In":         _flagged(sold_in),
+                "ASIN":            r["asin"],
+                "Product":         r["title"] or "",
+                "LPN":             lpn,
+                "Customer Reason": reason or "—",
+                "Comment":         comment,
+                "Flagged Because": "Comment says broken" if is_brk else "Customer: arrived damaged",
+                "Sold Again":      " · ".join(
+                    f"returned {(h['return_date'] or '')[:10]} as {h['disposition'] or '?'}" for h in later),
+                "Units":           q,
+                "_strong":         is_brk,
+            })
+        elif out == "unfulfillable" and sold_in in in_scope:
+            try:
+                age = (today - _dt.date.fromisoformat((r["return_date"] or "")[:10])).days
+            except ValueError:
+                age = None
+            unfulfillable.append({
+                "Sold In":         _flagged(sold_in),
+                "Held At":         _flagged(r["held_mkt"]),
+                "Return Date":     (r["return_date"] or "")[:10],
+                "Days Since Return": age,
+                "ASIN":            r["asin"],
+                "Product":         r["title"] or "",
+                "LPN":             lpn,
+                "Grade":           r["disposition"] or "—",
+                "Customer Reason": reason or "—",
+                "Comment":         comment,
+                "Units":           q,
+            })
+
+    units_sold = sum(u for u, _t in sold_asin.values())
+    rate = damaged / units_sold * 100 if units_sold else None
+
+    out_df = pd.DataFrame([
+        {"Outcome": OUTCOME_LABEL[k], "Units": outcomes[k],
+         "% of Returns": round(outcomes[k] / n_returns * 100, 1) if n_returns else None}
+        for k in OUTCOME_LABEL if outcomes[k]])
+
+    by_c: dict[str, list] = defaultdict(lambda: [0, 0])
+    for mkt, (units, _t) in sold_mkt.items():
+        by_c[_flagged(mkt)][0] += units
+    for mkt, q in dmg_mkt.items():
+        by_c[_flagged(mkt)][1] += q
+    country_df = pd.DataFrame([
+        {"Country": c, "Units Sold": s, "Arrived Damaged": n,
+         "Breakage %": round(n / s * 100, 2) if s else None}
+        for c, (s, n) in sorted(by_c.items(), key=lambda x: -x[1][0]) if s or n])
+
+    for asin, (_u, title) in sold_asin.items():
+        by_asin[asin]["title"] = by_asin[asin]["title"] or title
+    asin_rows = []
+    for asin, d in by_asin.items():
+        sold = sold_asin.get(asin, (0, ""))[0]
+        a_rate = d["damaged"] / sold * 100 if sold else None
+        asin_rows.append({
+            "ASIN":              asin,
+            "Product":           d["title"],
+            "Units Sold":        sold,
+            "Arrived Damaged":   d["damaged"],
+            "Breakage %":        round(a_rate, 2) if a_rate is not None else None,
+            "× Average":         round(a_rate / rate, 1) if a_rate is not None and rate else None,
+            "Returns":           d["returns"],
+            "Not Back to Stock": d["not_back"],
+        })
+    asin_df = pd.DataFrame(asin_rows)
+    if not asin_df.empty:
+        asin_df = asin_df.sort_values(["Breakage %", "Arrived Damaged"], ascending=False,
+                                      na_position="last")
+
+    rb_df = pd.DataFrame(restocked_broken)
+    rb_units = int(rb_df["Units"].sum()) if not rb_df.empty else 0
+    if not rb_df.empty:
+        rb_df = (rb_df.sort_values(["_strong", "Return Date"], ascending=False)
+                 .drop(columns="_strong"))
+    uf_df = pd.DataFrame(unfulfillable)
+    uf_units = int(uf_df["Units"].sum()) if not uf_df.empty else 0
+    uf_recent = (int(uf_df.loc[uf_df["Days Since Return"].fillna(10**6) <= 30, "Units"].sum())
+                 if not uf_df.empty else 0)
+    if not uf_df.empty:
+        uf_df = uf_df.sort_values(["Return Date", "Held At", "ASIN"], ascending=[False, True, True])
+
+    return {
+        "units_sold":             units_sold,
+        "returns":                n_returns,
+        "damaged":                damaged,
+        "damaged_fc":             damaged_fc,
+        "damaged_carrier":        damaged_carrier,
+        "damaged_with_comment":   damaged_with_comment,
+        "broken_comments":        broken_comments,
+        "rate":                   rate,
+        "not_back":               n_returns - outcomes["restocked"],
+        "outcomes":               out_df,
+        "by_country":             country_df,
+        "by_asin":                asin_df,
+        "restocked_broken":       rb_df,
+        "restocked_broken_units": rb_units,
+        "unfulfillable":          uf_df,
+        "unfulfillable_units":    uf_units,
+        "unfulfillable_recent_units": uf_recent,
     }
 
 
