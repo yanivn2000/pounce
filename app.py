@@ -8165,8 +8165,8 @@ if _nav == "💰 Cash Forecast":
         get_items as _cf_get_items, add_item, update_item, delete_item, change_from_month, add_account,
         build_forecast, _CATEGORIES, MONTHS as CF_MONTHS, COMPANY_LABELS,
         get_setting, set_setting,
-        get_inventory_value_forecast, get_current_inventory_value,
-        get_unshipped_inventory_value,
+        get_inventory_value_forecast, get_inventory_value_basis,
+        get_measured_cogs_pct, adopt_measured_cogs_pct,
     )
     import sqlite3 as _cf_sqlite
 
@@ -8295,28 +8295,45 @@ if _nav == "💰 Cash Forecast":
             _il_exp_keys = [k for k in _expense_keys if k[1] == "IL"]
 
             # ── Inventory value depletion (COGS ≈ cash tied up in stock) ────
+            try:
+                _cogs_measured = get_measured_cogs_pct(_cf_conn, _cf_usd_nis)
+                adopt_measured_cogs_pct(_cf_conn, _cogs_measured)
+            except Exception:
+                _cogs_measured = None
             _cogs_pct_val = int(get_setting(_cf_conn, "cogs_pct"))
             _cw_cogs, _ = st.columns([1, 4])
             with _cw_cogs:
                 _cogs_pct = st.number_input(
                     "📦 COGS % of sales",
                     min_value=0, max_value=100, value=_cogs_pct_val, step=1,
-                    help="Estimated % of gross sales consumed as COGS each month "
-                         "(drives inventory depletion below). Default 8%.",
+                    help="Share of gross sales that leaves stock as cost of goods: units "
+                         "sold × unit cost ÷ gross sales. Drives the stock depletion below. "
+                         + (f"Measured over the last 12 months of transactions: {_cogs_measured:.1f}% "
+                            "(returns put back on sale not netted out)."
+                            if _cogs_measured else ""),
                     key="cf_cogs_pct"
                 )
             if _cogs_pct != _cogs_pct_val:
                 set_setting(_cf_conn, "cogs_pct", _cogs_pct)
 
-            _inv_forecast = get_inventory_value_forecast(
-                _cf_conn, _cf_months, _cf_growth, _cf_usd_nis, _cogs_pct / 100.0
-            )
+            # Stock value at each month's end: start from the latest inventory
+            # reports + draft shipments, take off what sold since the report date,
+            # then each month's COGS. A failure shows, not a silent zero.
+            try:
+                _inv_basis = get_inventory_value_basis(_cf_conn)
+                _inv_forecast = get_inventory_value_forecast(
+                    _cf_conn, _cf_months, _cf_growth, _cf_usd_nis, _cogs_pct / 100.0,
+                    basis=_inv_basis,
+                )
+            except Exception as _inv_err:
+                _inv_basis, _inv_forecast = None, []
+                st.warning(f"📦 Stock value could not be computed: {_inv_err}")
             # Map ym → projected inventory value + monthly COGS (aligned to _cf_result)
             _inv_by_ym  = {r["ym"]: r["inventory_value"] for r in _inv_forecast}
             _cogs_by_ym = {r["ym"]: r["cogs"] for r in _inv_forecast}
             _has_inv    = bool(_inv_forecast)
-            _onhand_inv = get_current_inventory_value(_cf_conn) if _has_inv else 0.0
-            _draft_inv  = get_unshipped_inventory_value(_cf_conn) if _has_inv else 0.0
+            _onhand_inv = _inv_basis["onhand_value"] if _has_inv else 0.0
+            _draft_inv  = _inv_basis["draft_value"] if _has_inv else 0.0
             _current_inv = _onhand_inv + _draft_inv
 
             # ── Build cash-flow statement table ───────────────────────────
@@ -8527,20 +8544,185 @@ if _nav == "💰 Cash Forecast":
                 st.warning(f"⚠️ Closing balance drops below ${_cf_warn_usd:,} in: **{', '.join(_warn_labels)}**")
 
             # ── Inventory depletion note ───────────────────────────────────
+            if _inv_basis is not None and not _inv_basis["snapshot_date"]:
+                st.caption("📦 No inventory reports yet — upload them in Inventory → 📤 Upload "
+                           "Data to see the stock value here.")
             if _has_inv:
-                st.caption(
-                    f"📦 Starting value **${_current_inv:,.0f}** = "
-                    f"${_onhand_inv:,.0f} on-hand (snapshot: available + inbound + reserved) "
-                    f"+ ${_draft_inv:,.0f} in-production (draft shipments). "
-                    f"The current month shows this on-hand value; it is then depleted each "
-                    f"following month by 🏭 Monthly COGS (last-year sales × growth × {_cogs_pct}%). "
-                    f"**💎 Cash + Inventory** = closing balance + stock value."
-                )
+                import datetime as _inv_dt
+                from db.inventory import LOCATIONS as _INV_LOCS
+
+                def _inv_d(iso):
+                    return _inv_dt.date.fromisoformat(iso).strftime("%-d %b %Y")
+
+                def _inv_lbl(loc):
+                    return _INV_LOCS.get(loc, {}).get("label", loc)
+
+                _f0 = _inv_forecast[0]
+                _snap = _inv_basis["snapshot_date"]
+
+                def _n(k, one, many=None):
+                    return f"{k:,} {one if k == 1 else (many or one + 's')}"
+
+                _cap = [
+                    "📦 **Stock value** at unit cost from Products (BOM manufacturer + service; a "
+                    "landed cost where one is set; Sellerboard cost where there is none). "
+                    + ("Freight and duty are in it where set in Products. "
+                       if _inv_basis["freight_in_cost"] else
+                       "That is factory cost: freight, duty and inbound fees are not in it. ")
+                    + "Shown at each month's end."
+                ]
+                # Shown parts add up to the shown total (rounded once).
+                _start_r = round(_f0["start_value"])
+                _onhand_r = round(_onhand_inv)
+                _manual_locs = [_l for _l in _inv_basis["location_dates"]
+                                if _INV_LOCS.get(_l, {}).get("type") in ("Production", "Warehouse")]
+                _other_dates = ", ".join(
+                    f"{_inv_lbl(_l)}: {_inv_d(_d)}"
+                    for _l, _d in sorted(_inv_basis["location_dates"].items())
+                    if _d != _snap and _l not in _manual_locs)
+                _cap.append(
+                    f"Start: ${_onhand_r:,} on hand in the inventory reports of "
+                    f"{_inv_d(_snap)}" + (f" ({_other_dates})" if _other_dates else "")
+                    + (" and manual entries (" + ", ".join(_inv_lbl(_l) for _l in _manual_locs) + ")"
+                       if _manual_locs else "")
+                    + f" — available + inbound + reserved — + ${_start_r - _onhand_r:,} in draft "
+                    f"shipments = **${_start_r:,}**.")
+                for _pa in _inv_basis.get("pairs_aligned", []):
+                    _cap.append(
+                        f"{_inv_lbl(_pa['location'])} is read at its {_inv_d(_pa['date'])} report "
+                        f"(not the newer {_inv_d(_pa['newer'])} one), in step with "
+                        f"{_inv_lbl(_pa['with'])}: stock moving between the two in between would "
+                        f"otherwise count twice or not at all.")
+                _cogs_r = round(_f0["cogs"])
+                _actual_r = round(_f0["actual_value"])
+                _sold_parts = []
+                _win = _f0["actual_windows"]
+                if _win:
+                    _units_txt = (
+                        f"{_n(_f0['actual_units_raw'], 'unit')} ordered on Amazon; "
+                        f"{_f0['actual_units']:,} counted, as no product goes below its stock"
+                        if _f0["actual_units_raw"] != _f0["actual_units"]
+                        else f"{_n(_f0['actual_units'], 'unit')} ordered on Amazon")
+                    _spans = {(_lo, _hi) for _lo, _hi in _win.values()}
+                    _when = (f"{_inv_d(next(iter(_spans))[0])} – {_inv_d(next(iter(_spans))[1])}"
+                             if len(_spans) == 1 else
+                             "(" + "; ".join(f"{_m} {_inv_d(_lo)} – {_inv_d(_hi)}"
+                                             for _m, (_lo, _hi) in sorted(_win.items())) + ")")
+                    _sold_parts.append(
+                        f"${_actual_r:,} of stock (at unit cost) sold {_when} ({_units_txt})")
+                if _f0["estimate_value"]:
+                    _sold_parts.append(
+                        f"${_cogs_r - _actual_r:,} estimated for "
+                        f"{_inv_d(_f0['estimate_from'])} – {_inv_d(_f0['estimate_to'])} from "
+                        f"the same days' orders a year earlier × unit cost × (1 + growth)")
+                _cap.append(
+                    f"{_f0['label']}: minus " + " and ".join(_sold_parts or ["nothing"])
+                    + f" — ${_cogs_r:,} in all, its 🏭 Monthly COGS.")
+                if len(set(_f0["starts"].values())) > 1:
+                    _cap.append(
+                        "Each marketplace counts from its own FBA report's date: "
+                        + ", ".join(f"{_m} {_inv_d(_d)}" for _m, _d in sorted(_f0["starts"].items()))
+                        + ".")
+                if len(set(_f0["imported_to"].values())) > 1:
+                    _cap.append(
+                        "Orders are imported to "
+                        + ", ".join(f"{_m} {_inv_d(_d)}" for _m, _d in sorted(_f0["imported_to"].items()))
+                        + " — each marketplace's sales from that day on are estimated.")
+                if _f0["left_out"]:
+                    _cap.append(
+                        "Sales on " + ", ".join(_f0["left_out"]) + " are not taken off: "
+                        "the FBA report they sell from is not counted.")
+                _cap.append(
+                    f"Each later month: minus 🏭 Monthly COGS = gross sales of the same month a "
+                    f"year earlier × (1 + growth) × {_cogs_pct}% (two years earlier, grown twice, "
+                    f"while that month isn't fully imported).")
+                _cap.append("**💎 Cash + Inventory** = closing balance + stock value.")
+                _narf = _inv_basis["narf"]
+                if _narf["units"]:
+                    _cap.append(
+                        f"Not counted: {_n(_narf['units'], 'unit')} (${_narf['value']:,.0f}) in the "
+                        f"FBA CA report that repeat US stock — Remote Fulfillment, the same units.")
+                _counted_drafts = [_dr for _dr in _inv_basis["drafts"]
+                                   if _dr["status"] != "arrived" and _dr["value"]]
+                if _counted_drafts:
+                    _cap.append(
+                        ("Draft shipment counted" if len(_counted_drafts) == 1
+                         else "Draft shipments counted")
+                        + " — mark a draft shipped in Inventory → 🚢 Shipments once it is sent:")
+                    for _dr in _counted_drafts:
+                        _note = ""
+                        if _dr["status"] == "partial":
+                            _note = (f" ({_dr['matched_pct']:.0f}% of its units already show as "
+                                     f"new inbound in the reports — if that part was sent, edit "
+                                     f"the draft down to what is still to come)")
+                        elif _dr["status"] == "unclear":
+                            _note = (f" (the {_inv_lbl(_dr['seen'][0])} report of "
+                                     f"{_inv_d(_dr['seen'][1])} lists inbound of these products "
+                                     f"covering {min(_dr['matched_pct'], 100):.0f}% of it; that can "
+                                     f"be an earlier shipment — if this one was sent, mark it shipped)")
+                        _cap.append(
+                            f"• {_dr['name']} ${_dr['value']:,.0f}"
+                            + (f", created {_inv_d(_dr['created'])}" if _dr["created"] else "")
+                            + _note)
+                st.caption("  \n".join(_cap))
+
+                for _dr in _inv_basis["drafts"]:
+                    if _dr["status"] == "arrived":
+                        _seen_loc, _seen_day = _dr["seen"]
+                        st.warning(
+                            f"🚚 Draft shipment **{_dr['name']}** ({_n(_dr['units'], 'unit')}, "
+                            f"${_dr['value']:,.0f}) already showed as inbound in the "
+                            f"{_inv_lbl(_seen_loc)} report of {_inv_d(_seen_day)}, so the reports "
+                            f"hold it and it is not counted again. Mark it shipped in "
+                            f"Inventory → 🚢 Shipments."
+                        )
+                for _st in _inv_basis["stale"]:
+                    _lbl = _inv_lbl(_st["location"])
+                    if _st.get("manual"):
+                        st.warning(
+                            f"🕰️ Not counted: **{_lbl}** — "
+                            + (f"its entry from {_inv_d(_st['date'])}" if _st["products"] == 1 else
+                               f"entries for {_st['products']:,} products from "
+                               f"{_inv_d(_st['date'])} or earlier")
+                            + f" ({_n(_st['units'], 'unit')}, ${_st['value']:,.0f}), more than a "
+                            f"week before the inventory reports ({_inv_d(_snap)}). Stock that moved "
+                            f"or sold since would be counted twice, so "
+                            + ("it is" if _st["products"] == 1 else "they are")
+                            + " left out. Update it in Inventory → ✏️ Manual Entry."
+                        )
+                    else:
+                        st.warning(
+                            f"🕰️ Not counted: **{_lbl}** — its last report is from "
+                            f"{_inv_d(_st['date'])} ({_n(_st['units'], 'unit')}, "
+                            f"${_st['value']:,.0f}), more than a week before the other inventory "
+                            f"reports ({_inv_d(_snap)}). Stock that moved or sold since would be "
+                            f"counted twice, so it is left out. Upload a fresh {_lbl} report — "
+                            f"best on the same day as the others — in Inventory → 📤 Upload Data."
+                        )
+                for _pg in _inv_basis.get("pair_gaps", []):
+                    st.warning(
+                        f"📅 {_inv_lbl(_pg['to'])} ({_inv_d(_pg['to_date'])}) and "
+                        f"{_inv_lbl(_pg['from'])} ({_inv_d(_pg['from_date'])}) are read from reports "
+                        f"more than two days apart: stock that moved from {_inv_lbl(_pg['from'])} to "
+                        f"{_inv_lbl(_pg['to'])} in between is counted twice or not at all. Upload "
+                        f"both on the same day."
+                    )
+                _snap_age = (_inv_dt.date.today() - _inv_dt.date.fromisoformat(_snap)).days
+                if _snap_age > 14:
+                    st.info(
+                        f"📦 The inventory reports are from {_inv_d(_snap)}, {_snap_age} days ago. "
+                        + ("Sales since then are taken off, but goods shipped or received since "
+                           "then are not added" if _f0["starts"] else
+                           "Goods shipped or received since then are not added")
+                        + " (draft shipments aside). Upload fresh reports."
+                    )
                 _zero_months = [r["label"] for r in _inv_forecast if r["inventory_value"] <= 0]
                 if _zero_months:
                     st.warning(
-                        f"⚠️ Inventory may run out by **{_zero_months[0]}** at current sales pace. "
-                        f"Consider restocking before that date."
+                        f"⚠️ Inventory may run out by **{_zero_months[0]}** at the forecast sales "
+                        f"pace (last year × growth). Consider restocking before that date. "
+                        f"New production counts here once it is entered — as a draft shipment, "
+                        f"or in Inventory → ✏️ Manual Entry → Production (not both)."
                     )
 
     # ════════════════════════════════════════════════════════════════════════

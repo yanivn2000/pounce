@@ -531,8 +531,10 @@ def build_forecast(conn, months_ahead: int, usd_nis: float,
     completions = get_completions_set(conn)  # set of (item_id, ym)
 
     # Amazon payout history by year — each forecast month uses the same month one
-    # year before IT (fallback two years), so next calendar year's months use this
-    # year's actuals, not two-year-old ones.
+    # year before IT (fallback two years, grown twice, also when that month isn't
+    # fully imported yet), so next calendar year's months use this year's actuals,
+    # not two-year-old ones. See _base_month.
+    _through = tx_complete_through(conn)
     _net_by_year: dict[int, dict[int, float]] = {}
 
     def _net(y: int) -> dict[int, float]:
@@ -572,8 +574,7 @@ def build_forecast(conn, months_ahead: int, usd_nis: float,
         monthly_flows = []
 
         # ── Amazon payout ──────────────────────────────────────────────────
-        base           = _net(fy - 1).get(fm) or _net(fy - 2).get(fm, 0.0)
-        amz_payout_full = max(base * (1 + amazon_growth), 0.0)
+        amz_payout_full = max(_base_month(_net, fy, fm, _through, amazon_growth), 0.0)
 
         # Prorate for the month that contains balance_date
         if _bdate.year == fy and _bdate.month == fm:
@@ -662,71 +663,357 @@ def build_forecast(conn, months_ahead: int, usd_nis: float,
 
 
 # ── Inventory Value Forecast ──────────────────────────────────────────────────
-def get_current_inventory_value(conn) -> float:
-    """Return total inventory value in USD from the latest snapshot.
+# Stock is priced with the app-wide unified unit cost (get_unified_unit_cost_map:
+# BOM manufacturer + service cost, a Products landed-cost override where set,
+# Sellerboard COGS where there is neither).
 
-    Counts all owned units: available + inbound + reserved across every location
-    (FBA, AWD, 3PL). Each unit is priced with the app-wide unified cost map
-    (``get_unified_unit_cost_map()``) — the same per-ASIN cost the Inventory
-    Overview uses — so both views price stock identically (BOM cost, with a
-    product_costs landed-cost override and a Sellerboard COGS fallback). Does NOT
-    include draft/unshipped shipments (tracked in cartons separately) — see
-    get_unshipped_inventory_value().
+# Amazon's own inventory reports (one file each; AWD_CN rides in the AWD file
+# and gets no vote). The date most of them share — the earlier on a tie, as a
+# newer report always counts — is the reference date: a lone later upload, a
+# 3PL report or a manual entry doesn't move it. With none, a 3PL report sets
+# it; manual entries never do.
+_REPORT_LOCATIONS = ("FBA_US", "FBA_CA", "FBA_UK", "AWD_US")
+_MANUAL_LOCATIONS = ("PRODUCTION", "WH_CN")
+# Marketplace → the FBA location its sales come out of. Other marketplaces sell
+# stock no location tracks, so their sales don't draw these locations down.
+_MARKET_FBA = {"amazon.com": "FBA_US", "amazon.ca": "FBA_CA", "amazon.co.uk": "FBA_UK"}
+# A location is read at its own latest report and counted when that report is
+# newer than the reference date or at most this many days older (one upload
+# round). Older ones are left out: stock moved or sold since would count twice.
+# Manual locations apply the rule per ASIN (each is entered on its own date).
+_SAME_ROUND_DAYS = 7
+# Stock moves from the first location of each pair to the second (AWD → FBA,
+# 3PL → FBA). Read more than _PAIR_DAYS apart, units moved in between would be
+# in both reports or in neither, so the pair is read at its latest reports that
+# are that close (in the same round), else flagged.
+_PAIRED_LOCATIONS = (("AWD_US", "FBA_US"), ("3PL_UK", "FBA_UK"))
+_PAIR_DAYS = 2
+# Where a draft shipment's goods show up once Amazon / the 3PL sees them coming,
+# in matching order. A destination not listed (China, unknown) is never matched:
+# the draft counts until it is marked shipped.
+_DRAFT_DEST_LOCATIONS = {
+    "US": ("AWD_US", "FBA_US"),
+    "CA": ("FBA_CA",),
+    "UK": ("3PL_UK", "FBA_UK"),
+}
+# A draft has arrived once at least this share of its units appeared as NEW
+# inbound, ASIN by ASIN, in a report of a location that is counted now. New =
+# above what that location still listed from before the draft existed, and
+# above what an earlier draft that arrived since still has listed (inbound
+# that was ever lower in between can't be the old one any more); at FBA US
+# also above what left AWD US since (AWD → FBA transfers).
+_DRAFT_ARRIVED = 0.9
+# From this share on, a draft that hasn't arrived gets a note: part of it may
+# have been sent. It still counts in full — inbound that size can also be other
+# shipments or AWD → FBA transfers.
+_DRAFT_PARTIAL = 0.1
+
+_SOLD_SQL = ("COALESCE(order_status, '') <> 'Cancelled' AND COALESCE(asin, '') <> ''")
+
+
+def _narf_mirrors(ca_rows: dict, us_rows: dict) -> set:
+    """ASINs whose FBA_CA row repeats the FBA_US row of the same day (Remote
+    Fulfillment / NARF).
+
+    For ASINs sold in Canada from US stock, Amazon copies the US quantity into
+    the Canada inventory report: the same physical units. Rows are
+    {asin: (available, inbound, reserved)}. A mirror has the same inbound and a
+    total within 5 units or 2% (the tolerance of the pick & pack fee check in
+    db/fba_fees.py); real Canada stock differs in inbound or available."""
+    out = set()
+    for a, (cav, cib, crs) in ca_rows.items():
+        if a not in us_rows:
+            continue
+        uav, uib, urs = us_rows[a]
+        ca, us = cav + cib + crs, uav + uib + urs
+        if ca > 0 and us > 0 and cib == uib and abs(ca - us) <= max(5, 0.02 * max(ca, us)):
+            out.add(a)
+    return out
+
+
+def _next_month_start(y: int, m: int) -> str:
+    return f"{y + (m == 12)}-{m % 12 + 1:02d}-01"
+
+
+def _month_last_day(y: int, m: int) -> str:
+    import calendar
+    return f"{y}-{m:02d}-{calendar.monthrange(y, m)[1]:02d}"
+
+
+def get_inventory_value_basis(conn) -> dict:
+    """What the Cash Forecast's stock value starts from.
+
+    On hand: available + inbound + reserved, each location at its own latest
+    report (manual locations: each ASIN's latest entry). snapshot_date is the
+    reference date (see _REPORT_LOCATIONS); location_dates the date each counted
+    location is read at. A location — or a manual ASIN — more than
+    _SAME_ROUND_DAYS older than the reference goes to 'stale', not counted.
+    FBA_CA rows that mirror FBA_US (Remote Fulfillment) go to 'narf', not counted.
+
+    Drafts: shipments with status 'draft' (cartons × carton_units). One that
+    arrived (see _DRAFT_ARRIVED) is held by the reports: status 'arrived', not
+    counted. One partly showing as new inbound gets status 'partial', one whose
+    products are listed as inbound in that size but not as new 'unclear' (both a
+    note); they still count in full. pairs_aligned / pair_gaps: see
+    _PAIRED_LOCATIONS.
     """
+    import datetime as _dt
+    from db.productions import get_unified_unit_cost_map
+    cost = get_unified_unit_cost_map()
+
+    def uc(asin) -> float:
+        return float(cost.get(str(asin or "").upper(), 0) or 0)
+
+    out = {"snapshot_date": None, "onhand_value": 0.0, "onhand_units": 0,
+           "units_by_asin": {}, "by_location": {}, "location_dates": {},
+           "narf": {"asins": [], "units": 0, "value": 0.0},
+           "stale": [], "drafts": [], "draft_value": 0.0, "draft_units_by_asin": {},
+           "pairs_aligned": [], "pair_gaps": [], "freight_in_cost": False}
+
+    # Every report row: {(location, date): {asin: (available, inbound, reserved)}}
+    every: dict[tuple, dict] = {}
+    for loc, day, a, av, ib, rs in conn.execute(
+            "SELECT location, snapshot_date, UPPER(asin), SUM(COALESCE(units_available, 0)), "
+            "SUM(COALESCE(units_inbound, 0)), SUM(COALESCE(units_reserved, 0)) "
+            "FROM inventory_snapshots GROUP BY location, snapshot_date, UPPER(asin)").fetchall():
+        every.setdefault((loc, day), {})[a] = (av or 0, ib or 0, rs or 0)
+    days_of: dict[str, list] = {}
+    for loc, day in sorted(every):
+        days_of.setdefault(loc, []).append(day)
+
+    def _days_apart(a: str, b: str) -> int:
+        return abs((_dt.date.fromisoformat(a) - _dt.date.fromisoformat(b)).days)
+
+    # Remote Fulfillment mirrors of a CA report: judged against the US report of
+    # the same day. Without one: the mirrors of the last day both reported (else
+    # the first), plus ASINs that match the nearest US report of the same round
+    # (a mirror is exact on its own day, so a wider tolerance would take in real
+    # Canada stock).
+    us_days = days_of.get("FBA_US", [])
+    common = sorted(set(days_of.get("FBA_CA", [])) & set(us_days))
+    _mirror_cache: dict[str, set] = {}
+
+    def mirrors_for(ca_day: str) -> set:
+        if ca_day not in _mirror_cache:
+            ca_rows = every[("FBA_CA", ca_day)]
+            if ca_day in us_days:
+                found = _narf_mirrors(ca_rows, every[("FBA_US", ca_day)])
+            else:
+                found = set()
+                if common:
+                    before = [x for x in common if x <= ca_day]
+                    x = before[-1] if before else common[0]
+                    found |= _narf_mirrors(every[("FBA_CA", x)], every[("FBA_US", x)]) & set(ca_rows)
+                near = sorted((x for x in us_days if _days_apart(x, ca_day) <= _SAME_ROUND_DAYS),
+                              key=lambda x: (_days_apart(x, ca_day), x))
+                if near:
+                    found |= _narf_mirrors(ca_rows, every[("FBA_US", near[0])])
+            _mirror_cache[ca_day] = found
+        return _mirror_cache[ca_day]
+
+    latest = {loc: days[-1] for loc, days in days_of.items()}
+    votes = [latest[loc] for loc in _REPORT_LOCATIONS if loc in latest] \
+        or ([latest["3PL_UK"]] if "3PL_UK" in latest else [])
+    ref = min(votes, key=lambda d: (-votes.count(d), d)) if votes else None
+    out["snapshot_date"] = ref
+    if not ref:
+        return out
+    cutoff = (_dt.date.fromisoformat(ref) - _dt.timedelta(days=_SAME_ROUND_DAYS)).isoformat()
+
+    # What each location contributes: report locations by their latest report,
+    # manual ones by each ASIN's latest entry.
+    counted: dict[str, dict] = {}
+    stale: dict[str, dict] = {}
+    for loc, days in days_of.items():
+        if loc in _MANUAL_LOCATIONS:
+            per_asin: dict[str, tuple] = {}
+            for day in days:                                   # ascending → latest wins
+                for a, v in every[(loc, day)].items():
+                    per_asin[a] = (day, v)
+            for a, (day, v) in per_asin.items():
+                bucket = counted if day >= cutoff else stale
+                b = bucket.setdefault(loc, {"date": day, "rows": {}})
+                b["date"] = max(b["date"], day)
+                b["rows"][a] = v
+        else:
+            day = days[-1]
+            (counted if day >= cutoff else stale)[loc] = {"date": day, "rows": every[(loc, day)]}
+
+    # Paired locations read in step (see _PAIRED_LOCATIONS).
+    for up, down in _PAIRED_LOCATIONS:
+        if up not in counted or down not in counted or \
+                _days_apart(counted[up]["date"], counted[down]["date"]) <= _PAIR_DAYS:
+            continue
+        close = [(du, dd) for du in days_of[up] for dd in days_of[down]
+                 if du >= cutoff and dd >= cutoff and _days_apart(du, dd) <= _PAIR_DAYS]
+        if close:
+            du, dd = max(close, key=lambda p: (min(p), max(p)))
+            for loc, day in ((up, du), (down, dd)):
+                if counted[loc]["date"] != day:
+                    out["pairs_aligned"].append(
+                        {"location": loc, "date": day, "newer": counted[loc]["date"],
+                         "with": down if loc == up else up})
+                counted[loc] = {"date": day, "rows": every[(loc, day)]}
+        else:
+            out["pair_gaps"].append({"from": up, "from_date": counted[up]["date"],
+                                     "to": down, "to_date": counted[down]["date"]})
+
+    for loc, b in stale.items():
+        skip = mirrors_for(b["date"]) if loc == "FBA_CA" else set()
+        units = sum(sum(v) for a, v in b["rows"].items() if a not in skip)
+        if units > 0:
+            out["stale"].append({
+                "location": loc, "date": b["date"], "units": int(units),
+                "products": sum(1 for a, v in b["rows"].items() if a not in skip and sum(v) > 0),
+                "manual": loc in _MANUAL_LOCATIONS,
+                "value": sum(sum(v) * uc(a) for a, v in b["rows"].items() if a not in skip)})
+    out["stale"].sort(key=lambda s: s["location"])
+
+    for loc, b in counted.items():
+        out["location_dates"][loc] = b["date"]
+        skip = mirrors_for(b["date"]) if loc == "FBA_CA" else set()
+        for a, v in b["rows"].items():
+            units = sum(v)
+            if a in skip:
+                out["narf"]["asins"].append(a)
+                out["narf"]["units"] += int(units)
+                out["narf"]["value"] += units * uc(a)
+                continue
+            out["onhand_value"] += units * uc(a)
+            out["onhand_units"] += int(units)
+            out["units_by_asin"][a] = out["units_by_asin"].get(a, 0) + units
+            out["by_location"][loc] = out["by_location"].get(loc, 0.0) + units * uc(a)
+    out["narf"]["asins"].sort()
+
     try:
-        qty_rows = conn.execute("""
-            SELECT UPPER(asin) AS asin,
-                   SUM(COALESCE(units_available, 0)
-                     + COALESCE(units_inbound, 0)
-                     + COALESCE(units_reserved, 0)) AS qty
-            FROM inventory_snapshots
-            WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM inventory_snapshots)
-            GROUP BY UPPER(asin)
-        """).fetchall()
-        if not qty_rows:
-            return 0.0
-
-        from db.productions import get_unified_unit_cost_map
-        cost = get_unified_unit_cost_map()
-        return sum(
-            float(qty or 0) * float(cost.get(str(asin).upper(), 0) or 0)
-            for asin, qty in qty_rows
-        )
+        from products import get_cost_map_db
+        held = set(out["units_by_asin"])
+        out["freight_in_cost"] = any(
+            (e.get("shipping_cost") or 0) + (e.get("customs_cost") or 0) > 0
+            for a, e in get_cost_map_db().items() if str(a).upper() in held)
     except Exception:
-        return 0.0
+        pass
 
-
-def get_unshipped_inventory_value(conn) -> float:
-    """Value of draft (not-yet-shipped) shipments = cartons × carton_units × COGS.
-
-    This is stock the user is producing / planning but that Amazon hasn't received
-    yet (so it's NOT in the inventory snapshot). The user controls it via the
-    shipment 'status' field: only status='draft' counts here. Once a shipment is
-    actually received (shows up as snapshot inbound), change its status off 'draft'
-    so it is not double-counted.
-    """
-    try:
-        rows = conn.execute("""
-            SELECT UPPER(pc.asin) AS asin,
-                   SUM(sl.num_cartons * COALESCE(pc.carton_units, 0)) AS units
-            FROM shipments sh
-            JOIN shipment_lines sl   ON sl.shipment_id = sh.id
-            LEFT JOIN products_catalog pc ON UPPER(pc.sku) = UPPER(sl.sku)
-            WHERE sh.status = 'draft'
-            GROUP BY UPPER(pc.asin)
-        """).fetchall()
-        if not rows:
+    # ── Drafts ────────────────────────────────────────────────────────────────
+    def inbound(loc: str, day: str, a: str) -> float:
+        rows = every.get((loc, day), {})
+        if a not in rows or (loc == "FBA_CA" and a in mirrors_for(day)):
             return 0.0
+        return rows[a][1]
 
-        # Same unified per-ASIN cost as on-hand value / Inventory Overview.
-        from db.productions import get_unified_unit_cost_map
-        cost = get_unified_unit_cost_map()
-        return sum(
-            float(u or 0) * float(cost.get(str(a).upper(), 0) or 0)
-            for a, u in rows
-        )
-    except Exception:
-        return 0.0
+    # One catalog row per SKU (a SKU listed twice must not double the units).
+    drows = conn.execute("""
+        SELECT sh.id, sh.name, sh.destination, sh.created_at, pc.asin,
+               SUM(sl.num_cartons * COALESCE(pc.carton_units, 0))
+        FROM shipments sh
+        JOIN shipment_lines sl ON sl.shipment_id = sh.id
+        LEFT JOIN (SELECT UPPER(sku) AS usku, MAX(UPPER(asin)) AS asin,
+                          MAX(carton_units) AS carton_units
+                   FROM products_catalog WHERE COALESCE(sku, '') <> ''
+                   GROUP BY UPPER(sku)) pc ON pc.usku = UPPER(sl.sku)
+        WHERE sh.status = 'draft'
+        GROUP BY sh.id, pc.asin
+        ORDER BY sh.created_at, sh.id
+    """).fetchall()
+    drafts: dict[int, dict] = {}
+    for sid, name, dest, created, asin, units in drows:
+        d = drafts.setdefault(sid, {"id": sid, "name": name, "destination": dest,
+                                    "created": (created or "")[:10], "by_asin": {}})
+        if asin and units:
+            d["by_asin"][asin] = d["by_asin"].get(asin, 0) + units
+
+    # (loc, asin) → [(report day, units)] that earlier drafts were matched to.
+    claimed: dict[tuple, list] = {}
+
+    def lowest_inbound(loc: str, a: str, d_from: str, d_to: str) -> float:
+        """Inbound listed in every report from d_from to d_to: what can still be
+        left of inbound listed on d_from (inbound only ever leaves)."""
+        return min((inbound(loc, x, a) for x in days_of.get(loc, []) if d_from <= x <= d_to),
+                   default=0.0)
+
+    def new_inbound(loc: str, day: str, a: str, created: str) -> float:
+        """Inbound on `day` above what can still be left of the inbound the
+        location listed before the draft was created, and of the inbound
+        earlier drafts were matched to since."""
+        before = [x for x in days_of.get(loc, []) if x < created]
+        base_day = before[-1] if before else ""
+        base = lowest_inbound(loc, a, base_day, day) if base_day else 0.0
+        taken = sum(min(u, lowest_inbound(loc, a, cday, day))
+                    for cday, u in claimed.get((loc, a), []) if base_day < cday <= day)
+        moved = awd_outflow(a, base_day, day) if loc == "FBA_US" and base_day else 0.0
+        return max(0.0, inbound(loc, day, a) - base - taken - moved)
+
+    def awd_outflow(a: str, d_from: str, d_to: str) -> float:
+        """Units AWD US held less on d_to than on d_from: sent on to FBA US,
+        where they show as inbound — not a new shipment."""
+        awd = days_of.get("AWD_US", [])
+        b0 = [x for x in awd if x <= d_from]
+        b1 = [x for x in awd if x <= d_to]
+        if not b0 or not b1 or b0[-1] == b1[-1]:
+            return 0.0
+        tot = lambda x: sum(every[("AWD_US", x)].get(a, (0, 0, 0)))
+        return max(0.0, tot(b0[-1]) - tot(b1[-1]))
+
+    def match(by_asin: dict, locs, day_of, created: str) -> tuple[float, list]:
+        matched, claims = 0.0, []
+        for a, u in by_asin.items():
+            need = u
+            for loc in locs:
+                day = day_of(loc)
+                if not day or need <= 0:
+                    continue
+                take = min(need, new_inbound(loc, day, a, created))
+                if take > 0:
+                    claims.append(((loc, day, a), take))
+                    need -= take
+            matched += u - need
+        return matched, claims
+
+    for d in drafts.values():
+        units = sum(d["by_asin"].values())
+        value = sum(u * uc(a) for a, u in d["by_asin"].items())
+        dest = (d["destination"] or "").strip().upper()
+        # Only locations counted now: a report that is left out holds nothing.
+        locs = [loc for loc in _DRAFT_DEST_LOCATIONS.get(dest, ())
+                if loc in out["location_dates"] and loc not in _MANUAL_LOCATIONS]
+        entry = {"id": d["id"], "name": d["name"], "destination": d["destination"],
+                 "created": d["created"], "units": int(units), "value": value,
+                 "status": "counted", "seen": None, "matched_pct": 0.0}
+        if units and locs and d["created"]:
+            for day in sorted({x for loc in locs for x in days_of[loc]
+                               if d["created"] <= x <= out["location_dates"][loc]}):
+                matched, claims = match(
+                    d["by_asin"], locs,
+                    lambda loc, _day=day: _day if _day in days_of[loc] else None,
+                    d["created"])
+                if matched >= _DRAFT_ARRIVED * units:
+                    for (loc, cday, a), take in claims:
+                        claimed.setdefault((loc, a), []).append((cday, take))
+                    seen_loc = max(claims, key=lambda c: c[1])[0][0]
+                    entry.update(status="arrived", seen=(seen_loc, day),
+                                 matched_pct=matched / units * 100)
+                    break
+            if entry["status"] == "counted":
+                matched, _ = match(d["by_asin"], locs, out["location_dates"].get, d["created"])
+                if matched >= _DRAFT_PARTIAL * units:
+                    entry.update(status="partial", matched_pct=matched / units * 100)
+                else:
+                    # Inbound that can't be told apart from an earlier shipment's
+                    # (same products, same size) — worth a look, still counted.
+                    listed = sum(min(u, sum(inbound(loc, out["location_dates"][loc], a)
+                                            for loc in locs))
+                                 for a, u in d["by_asin"].items())
+                    if listed >= _DRAFT_ARRIVED * units:
+                        top = max(locs, key=lambda loc: sum(
+                            inbound(loc, out["location_dates"][loc], a) for a in d["by_asin"]))
+                        entry.update(status="unclear", seen=(top, out["location_dates"][top]),
+                                     matched_pct=listed / units * 100)
+        if entry["status"] != "arrived":
+            out["draft_value"] += value
+            for a, u in d["by_asin"].items():
+                out["draft_units_by_asin"][a] = out["draft_units_by_asin"].get(a, 0) + u
+        out["drafts"].append(entry)
+    return out
 
 
 def get_monthly_gross_sales(conn, year: int, usd_nis: float) -> dict[int, float]:
@@ -760,46 +1047,279 @@ def _monthly_gross_sales_cached(year: int, usd_nis: float, fp: tuple) -> dict[in
     return result
 
 
-def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
-                                  usd_nis: float, cogs_pct: float) -> list[dict]:
-    """Return list of {ym, label, cogs, inventory_value} dicts.
+def tx_complete_through(conn) -> str | None:
+    """The last day the transactions of every marketplace that matters are
+    imported through — one with at least 5% of gross sales over the 90 days up
+    to the newest transaction (a small, sporadic one doesn't hold it back)."""
+    return _tx_complete_through_cached(_amztx_fp())
 
-    Model: start from current inventory value, subtract each month's estimated
-    COGS (last-year gross sales × growth × COGS%). Falls back to prior year if
-    needed. Returns empty list when current inventory value is unknown.
-    """
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _tx_complete_through_cached(fp: tuple) -> str | None:
+    import datetime as _dt
+    conn = _get_conn_cf()
+    try:
+        newest = conn.execute(
+            "SELECT MAX(substr(tx_date, 1, 10)) FROM amazon_transactions "
+            "WHERE gross_sales > 0").fetchone()[0]
+        if not newest:
+            return None
+        since = (_dt.date.fromisoformat(newest) - _dt.timedelta(days=90)).isoformat()
+        rows = conn.execute(
+            "SELECT marketplace, currency, MAX(substr(tx_date, 1, 10)), "
+            "SUM(CASE WHEN substr(tx_date, 1, 10) >= ? THEN gross_sales ELSE 0 END) "
+            "FROM amazon_transactions WHERE gross_sales > 0 GROUP BY marketplace, currency",
+            [since]).fetchall()
+        rates = _fx.Rates(conn)
+    finally:
+        conn.close()
+    last: dict[str, str] = {}
+    usd: dict[str, float] = {}
+    for mkt, ccy, day, g in rows:
+        last[mkt] = max(last.get(mkt, ""), day or "")
+        usd[mkt] = usd.get(mkt, 0.0) + rates.to_usd(g or 0, ccy or "USD")
+    total = sum(usd.values())
+    big = [last[m] for m in last if total and usd[m] >= 0.05 * total]
+    return min(big) if big else newest
+
+
+def _base_month(history, y: int, m: int, complete_through: str | None,
+                growth: float) -> float:
+    """Forecast base for month m of year y: the same month a year before ×
+    (1 + growth) — or, when that month isn't fully imported (a partial month is
+    no base) or has nothing, two years before × (1 + growth)², then three."""
+    for back in (1, 2, 3):
+        if complete_through and _month_last_day(y - back, m) <= complete_through:
+            v = history(y - back).get(m)
+            if v:
+                return v * (1 + growth) ** back
+    return 0.0
+
+
+def adopt_measured_cogs_pct(conn, measured: float | None) -> bool:
+    """Once: a COGS % still at the default takes the measured value (rounded).
+    A value the owner chose stays, and so does any later choice. True if set."""
+    if measured is None or conn.execute(
+            "SELECT 1 FROM cashflow_settings WHERE key='cogs_pct_measured_adopted'").fetchone():
+        return False
+    if conn.execute("SELECT 1 FROM cashflow_settings WHERE key='cogs_pct'").fetchone():
+        changed = conn.execute(
+            "UPDATE cashflow_settings SET value=?, updated_at=CURRENT_TIMESTAMP "
+            "WHERE key='cogs_pct' AND value=?",
+            [str(int(round(measured))), _SETTING_DEFAULTS["cogs_pct"]]).rowcount
+    else:
+        changed = conn.execute("INSERT INTO cashflow_settings(key, value) VALUES('cogs_pct', ?)",
+                               [str(int(round(measured)))]).rowcount
+    conn.execute("INSERT OR IGNORE INTO cashflow_settings(key, value) "
+                 "VALUES('cogs_pct_measured_adopted', 'done')")
+    conn.commit()
+    return bool(changed)
+
+
+def get_measured_cogs_pct(conn, usd_nis: float) -> float | None:
+    """Units sold × unit cost ÷ gross sales over the 12 latest months every
+    selling marketplace has fully imported, in % — what the COGS % setting
+    stands for. Returns put back on sale are not netted out."""
     from datetime import date
-    today = date.today()
+    return _measured_cogs_pct_cached(date.today().isoformat(), usd_nis, _amztx_fp())
 
-    # Starting value = on-hand snapshot (avail+inbound+reserved) + draft shipments
-    # (in-production stock not yet received by Amazon).
-    current_value = get_current_inventory_value(conn) + get_unshipped_inventory_value(conn)
-    if current_value <= 0:
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _measured_cogs_pct_cached(today_iso: str, usd_nis: float, fp: tuple) -> float | None:
+    from datetime import date
+    conn = _get_conn_cf()
+    try:
+        return _measured_cogs_pct(conn, date.fromisoformat(today_iso), usd_nis)
+    finally:
+        conn.close()
+
+
+def _measured_cogs_pct(conn, today, usd_nis: float) -> float | None:
+    from db.productions import get_unified_unit_cost_map
+    through = tx_complete_through(conn)
+    if not through:
+        return None
+    y, m = today.year, today.month
+    months = []
+    while len(months) < 12 and y >= today.year - 3:
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+        if _month_last_day(y, m) <= through:
+            months.append((y, m))
+    gross_by_year: dict[int, dict[int, float]] = {}
+    cost = get_unified_unit_cost_map()
+    goods = gross = 0.0
+    for yy, mm in months:
+        if yy not in gross_by_year:
+            gross_by_year[yy] = get_monthly_gross_sales(conn, yy, usd_nis)
+        g = gross_by_year[yy].get(mm, 0.0)
+        if g <= 0:
+            continue
+        for a, u in conn.execute(
+                f"SELECT UPPER(asin), SUM(COALESCE(quantity, 0)) FROM orders "
+                f"WHERE order_date >= ? AND order_date < ? AND marketplace LIKE 'amazon.%' "
+                f"AND {_SOLD_SQL} GROUP BY 1",
+                [f"{yy}-{mm:02d}-01", _next_month_start(yy, mm)]).fetchall():
+            goods += float(u or 0) * float(cost.get(a, 0) or 0)
+        gross += g
+    return goods / gross * 100 if gross > 0 and goods > 0 else None
+
+
+def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
+                                  usd_nis: float, cogs_pct: float,
+                                  basis: dict | None = None) -> list[dict]:
+    """Stock value at the END of each forecast month, so 💎 Cash + Inventory pairs
+    it with that month's closing balance. Starts from get_inventory_value_basis().
+
+    Current month: what sold since the reports comes off, per marketplace from
+    its own FBA report's date (marketplaces whose FBA report isn't counted, or
+    that no location stocks, are left out) —
+      • actual orders × unit cost up to the day before the day its orders are
+        imported to (that day is partial);
+      • then the rest of the month: the same days' orders a year earlier × unit
+        cost × (1 + growth) (two years earlier, grown twice, if none);
+    each ASIN at most its counted units (selling more means stock arrived that
+    the reports don't hold).
+    Later months: COGS = gross sales of the same month a year before × (1 +
+    growth) × COGS% (two years before, grown twice, when that month isn't fully
+    imported) — the base build_forecast uses for the Amazon payout. [] without
+    an Amazon or 3PL report.
+    """
+    import calendar
+    import json
+    from datetime import date, timedelta
+    from db.productions import get_unified_unit_cost_map
+
+    basis = basis or get_inventory_value_basis(conn)
+    start_value = basis["onhand_value"] + basis["draft_value"]
+    if not basis["snapshot_date"] or start_value <= 0:
         return []
 
-    prev_year_sales = get_monthly_gross_sales(conn, today.year - 1, usd_nis)
-    two_years_sales = get_monthly_gross_sales(conn, today.year - 2, usd_nis)
+    today = date.today()
+    eom = date(today.year, today.month, calendar.monthrange(today.year, today.month)[1])
+    cost = get_unified_unit_cost_map()
+    through = tx_complete_through(conn)
+
+    def uc(a) -> float:
+        return float(cost.get(a, 0) or 0)
+
+    gross_by_year: dict[int, dict[int, float]] = {}
+
+    def _gross(y: int) -> dict[int, float]:
+        if y not in gross_by_year:
+            gross_by_year[y] = get_monthly_gross_sales(conn, y, usd_nis)
+        return gross_by_year[y]
+
+    def _month_cogs(y: int, m: int) -> float:
+        return _base_month(_gross, y, m, through, amazon_growth) * cogs_pct
+
+    # Marketplaces drawing counted stock down, each from its FBA report's date.
+    loc_dates = basis["location_dates"]
+    starts = {mkt: min(date.fromisoformat(loc_dates[loc]), today)
+              for mkt, loc in _MARKET_FBA.items() if loc in loc_dates}
+    left_out = sorted(mkt for mkt, loc in _MARKET_FBA.items() if loc not in loc_dates)
+
+    # How far each is imported: its latest order day, or the day of its last
+    # fresh import if later (db/importer.py records it). That day is partial:
+    # actual sales run to the day before, the estimate from that day on.
+    try:
+        _cov = conn.execute(
+            "SELECT value FROM app_settings WHERE key='orders_import_coverage'").fetchone()
+        recorded = json.loads(_cov[0]) if _cov else {}
+    except Exception:
+        recorded = {}
+    imported_to: dict[str, str] = {}
+    for mkt in starts:
+        last = conn.execute("SELECT MAX(order_date) FROM orders WHERE marketplace = ?",
+                            [mkt]).fetchone()[0]
+        stamp = str(recorded.get(mkt) or "")[:10]
+        if last or stamp:
+            imported_to[mkt] = max(last or "", stamp)
+    act_end = {mkt: max(s, min(date.fromisoformat(imported_to[mkt]), today))
+               if mkt in imported_to else s for mkt, s in starts.items()}
+
+    held = {a: basis["units_by_asin"].get(a, 0) + basis["draft_units_by_asin"].get(a, 0)
+            for a in set(basis["units_by_asin"]) | set(basis["draft_units_by_asin"])}
+
+    # ── Actual sales ─────────────────────────────────────────────────────────
+    sold: dict[str, float] = {}
+    windows = {mkt: (s, act_end[mkt]) for mkt, s in starts.items() if act_end[mkt] > s}
+    if windows:
+        for mkt, a, day, u in conn.execute(
+                f"SELECT marketplace, UPPER(asin), order_date, SUM(COALESCE(quantity, 0)) "
+                f"FROM orders WHERE order_date >= ? AND order_date < ? AND {_SOLD_SQL} "
+                f"AND marketplace IN ({','.join('?' * len(windows))}) GROUP BY 1, 2, 3",
+                [min(w[0] for w in windows.values()).isoformat(),
+                 max(w[1] for w in windows.values()).isoformat(), *windows]).fetchall():
+            lo, hi_excl = windows[mkt]
+            if lo.isoformat() <= day < hi_excl.isoformat():
+                sold[a] = sold.get(a, 0) + float(u or 0)
+    capped = {a: min(u, held.get(a, 0)) for a, u in sold.items()}
+    actual_units_raw = int(sum(sold.values()))
+    actual_value_raw = sum(u * uc(a) for a, u in sold.items())
+    actual_units = int(sum(capped.values()))
+    actual_value = sum(u * uc(a) for a, u in capped.items())
+    # {mkt: (first day, last day)} of the actual sales taken off
+    actual_windows = {mkt: (lo.isoformat(), (hi - timedelta(days=1)).isoformat())
+                      for mkt, (lo, hi) in windows.items()}
+
+    # ── Rest of the month: last year's orders on the same days ───────────────
+    est_from = {mkt: act_end[mkt] for mkt in starts if act_end[mkt] <= eom}
+    proj: dict[str, float] = {}
+    fallback = 0.0
+    if est_from:
+        d = min(est_from.values())
+        while d <= eom:
+            m_end = date(d.year, d.month, calendar.monthrange(d.year, d.month)[1])
+            d2 = min(m_end, eom)
+            hi = 31 if d2 == m_end else d2.day           # month end takes every later day
+            mkts = {mkt: max(f, d).day for mkt, f in est_from.items() if f <= d2}
+            if not mkts:
+                d = d2 + timedelta(days=1)
+                continue
+            got = False
+            for yy in (d.year - 1, d.year - 2):
+                if (yy, d.month) >= (today.year, today.month):
+                    continue                               # not over yet
+                rows = conn.execute(
+                    f"SELECT marketplace, UPPER(asin), CAST(substr(order_date, 9, 2) AS INTEGER), "
+                    f"SUM(COALESCE(quantity, 0)) FROM orders "
+                    f"WHERE order_date >= ? AND order_date < ? AND {_SOLD_SQL} "
+                    f"AND marketplace IN ({','.join('?' * len(mkts))}) GROUP BY 1, 2, 3",
+                    [f"{yy}-{d.month:02d}-01", _next_month_start(yy, d.month), *mkts]).fetchall()
+                if rows:
+                    grow = (1 + amazon_growth) ** (d.year - yy)
+                    for mkt, a, day, u in rows:
+                        if mkts[mkt] <= day <= hi:
+                            proj[a] = proj.get(a, 0) + float(u or 0) * grow
+                    got = True
+                    break
+            if not got:
+                dim = calendar.monthrange(d.year, d.month)[1]
+                fallback += _month_cogs(d.year, d.month) * (d2.day - min(mkts.values()) + 1) / dim
+            d = d2 + timedelta(days=1)
+    estimate_value = fallback + sum(
+        min(u, max(0.0, held.get(a, 0) - capped.get(a, 0))) * uc(a) for a, u in proj.items())
+
+    first_cogs = actual_value + estimate_value
+    inv_value = max(0.0, start_value - first_cogs)
+    result = [{
+        "ym": f"{today.year}-{today.month:02d}", "label": f"{MONTHS[today.month - 1]} {today.year}",
+        "cogs": first_cogs, "inventory_value": inv_value, "start_value": start_value,
+        "actual_value": actual_value, "actual_units": actual_units,
+        "actual_value_raw": actual_value_raw, "actual_units_raw": actual_units_raw,
+        "starts": {mkt: st.isoformat() for mkt, st in starts.items()},
+        "actual_windows": actual_windows,
+        "imported_to": imported_to, "left_out": left_out,
+        "estimate_value": estimate_value,
+        "estimate_from": min(est_from.values()).isoformat() if est_from else None,
+        "estimate_to": eom.isoformat(),
+    }]
 
     fy, fm = today.year, today.month
-    result = []
-    inv_value = current_value
-
-    for _i in range(months_ahead):
-        ym    = f"{fy}-{fm:02d}"
-        label = f"{MONTHS[fm - 1]} {fy}"
-        base  = prev_year_sales.get(fm) or two_years_sales.get(fm, 0.0)
-        cogs  = base * (1 + amazon_growth) * cogs_pct
-        # The current (first) month shows the actual on-hand value so it matches
-        # the snapshot / Inventory Overview instead of being net-of-COGS. The
-        # snapshot already reflects sales made so far this month, so depletion
-        # only begins from the next month forward.
-        if _i > 0:
-            inv_value = max(0.0, inv_value - cogs)
-        result.append({"ym": ym, "label": label,
+    for _ in range(months_ahead - 1):
+        fy, fm = (fy + 1, 1) if fm == 12 else (fy, fm + 1)
+        cogs = _month_cogs(fy, fm)
+        inv_value = max(0.0, inv_value - cogs)
+        result.append({"ym": f"{fy}-{fm:02d}", "label": f"{MONTHS[fm - 1]} {fy}",
                        "cogs": cogs, "inventory_value": inv_value})
-        fm += 1
-        if fm > 12:
-            fm = 1
-            fy += 1
-
     return result
