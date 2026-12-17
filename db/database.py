@@ -247,6 +247,7 @@ def init_db():
                 service_cost  REAL    DEFAULT 0
             );
         """)
+    _migrate_inventory_sku_detail(conn)
     _migrate_product_costs(conn)
     _migrate_recommendations_score(conn)
     _migrate_recommendations_source(conn)
@@ -299,6 +300,42 @@ def init_db():
     _migrate_campaign_manager(conn)
     _migrate_campaign_targets_v2(conn)
     conn.close()
+
+
+def _migrate_inventory_sku_detail(conn: sqlite3.Connection):
+    """Inventory reports list one row per SKU, and several SKUs can share an ASIN.
+
+    inventory_snapshots stays one row per (asin, location, snapshot_date) — the
+    sum over that ASIN's SKUs — and gains the FBA units Amazon is researching
+    (misplaced) or holds as unsellable. inventory_snapshot_skus keeps the raw
+    per-SKU rows of each imported report (idempotent).
+    """
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(inventory_snapshots)").fetchall()]
+    for col in ("units_researching", "units_unsellable"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE inventory_snapshots ADD COLUMN {col} INTEGER DEFAULT 0")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS inventory_snapshot_skus (
+            id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+            snapshot_date         TEXT NOT NULL,
+            location              TEXT NOT NULL,
+            asin                  TEXT NOT NULL,
+            sku                   TEXT,
+            title                 TEXT,
+            units_available       INTEGER DEFAULT 0,
+            units_inbound         INTEGER DEFAULT 0,
+            units_reserved        INTEGER DEFAULT 0,
+            units_researching     INTEGER DEFAULT 0,
+            units_unsellable      INTEGER DEFAULT 0,
+            units_inbound_working INTEGER DEFAULT 0,
+            source                TEXT,
+            created_at            TEXT DEFAULT (datetime('now')),
+            UNIQUE(sku, location, snapshot_date)
+        );
+        CREATE INDEX IF NOT EXISTS idx_inv_sku_loc_date ON inventory_snapshot_skus(location, snapshot_date);
+        CREATE INDEX IF NOT EXISTS idx_inv_sku_asin     ON inventory_snapshot_skus(asin);
+    """)
+    conn.commit()
 
 
 def _migrate_campaign_targets_v2(conn: sqlite3.Connection):

@@ -68,14 +68,160 @@ ALERT_CRITICAL  = 45   # days
 ALERT_URGENT    = 90   # days
 ALERT_PLAN      = 135  # days
 ALERT_AGING     = 90   # days of stock = aging if velocity is low
+ALERT_RESEARCH  = 10   # FBA units in Amazon research that warrant a look
 
 
 # ── Importers ─────────────────────────────────────────────────────────────────
+# Inventory reports list one row per SKU, and several SKUs can share an ASIN
+# (e.g. a "-upc" variant listed with no stock). inventory_snapshots holds one
+# row per (asin, location, snapshot_date) — the SUM over that ASIN's SKUs —
+# and inventory_snapshot_skus the report's own per-SKU rows. Importing a
+# report SETS a location+date (never adds to it), so re-importing is harmless.
+# A unit field is None (stored NULL = unknown) when the report has no column
+# for it — e.g. an FBA file without afn-researching-quantity — never 0.
+
+_UNIT_FIELDS = ("units_available", "units_inbound", "units_reserved",
+                "units_researching", "units_unsellable", "units_inbound_working")
+
+
+def _text(val) -> str:
+    """Cell → stripped string; blank / NaN cells → ''."""
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() == "nan" else s
+
+
+def _sku_row(asin: str, sku: str, title: str, **units) -> dict:
+    """A field left out is 0; a field passed as None stays None (unknown)."""
+    row = {"asin": asin, "sku": sku, "title": title}
+    for f in _UNIT_FIELDS:
+        v = units.get(f, 0)
+        row[f] = None if v is None else int(v)
+    return row
+
+
+def _dedupe_skus(rows: list[dict], warnings: list[str]) -> list[dict]:
+    """One row per SKU. A SKU listed twice in the same file keeps its last row
+    (adding both would double count) and gets a warning. Rows without a SKU
+    are keyed by ASIN."""
+    out: dict[str, dict] = {}
+    times: dict[str, int] = {}
+    for r in rows:
+        key = r["sku"] or f"(no SKU) {r['asin']}"
+        if key in out:
+            times[key] = times.get(key, 1) + 1
+        out[key] = r
+    for key, n in times.items():
+        warnings.append(f"SKU {key} is listed {n} times in the file — kept its last row.")
+    return list(out.values())
+
+
+def _aggregate_by_asin(sku_rows: list[dict]) -> dict[str, dict]:
+    """{asin: summed units + the SKU (and its title) with the most stock}.
+    Stock = available + inbound + reserved; a tie keeps the SKU seen first.
+    A field unknown (None) on any of the ASIN's SKUs is unknown for the ASIN."""
+    agg: dict[str, dict] = {}
+    for r in sku_rows:
+        stock = r["units_available"] + r["units_inbound"] + r["units_reserved"]
+        a = agg.get(r["asin"])
+        if a is None:
+            a = agg[r["asin"]] = {f: 0 for f in _UNIT_FIELDS}
+            a.update(sku=r["sku"], title=r["title"], _stock=stock)
+        elif stock > a["_stock"]:
+            a.update(sku=r["sku"], title=r["title"] or a["title"], _stock=stock)
+        if not a["title"]:
+            a["title"] = r["title"]
+        for f in _UNIT_FIELDS:
+            a[f] = None if a[f] is None or r[f] is None else a[f] + r[f]
+    return agg
+
+
+def _save_location_snapshot(conn, snapshot_date: str, location: str, sku_rows: list[dict],
+                            source: str, update_cols: tuple, warnings: list[str]) -> list[str]:
+    """Write one report's rows for one location+date, inside the caller's
+    transaction: replace the per-SKU rows and set each ASIN's totals.
+    ASINs an earlier import of the same location+date listed but this report
+    does not are dropped (with a warning naming them) when this is the
+    location's newest report, so the current report is what counts. For an
+    older date they are kept (with a warning): that date's report can't be
+    downloaded again, and a file picked for the wrong date must not wipe it.
+    update_cols: unit columns an existing ASIN row takes from the report
+    (sku/title follow too, unless the report leaves them blank).
+    Returns the ASINs written."""
+    conn.execute("DELETE FROM inventory_snapshot_skus WHERE location=? AND snapshot_date=?",
+                 (location, snapshot_date))
+    for r in sku_rows:
+        try:
+            conn.execute("""
+                INSERT INTO inventory_snapshot_skus
+                    (snapshot_date, location, asin, sku, title, units_available, units_inbound,
+                     units_reserved, units_researching, units_unsellable, units_inbound_working, source)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (snapshot_date, location, r["asin"], r["sku"] or None, r["title"],
+                  *(r[f] for f in _UNIT_FIELDS), source))
+        except Exception as e:
+            warnings.append(f"SKU row skipped ({r['sku'] or r['asin']}/{location}): {e}")
+
+    agg = _aggregate_by_asin(sku_rows)
+    set_sql = ", ".join(
+        ["sku=COALESCE(NULLIF(excluded.sku, ''), sku)",
+         "title=COALESCE(NULLIF(excluded.title, ''), title)"]
+        + [f"{c}=excluded.{c}" for c in update_cols])
+    written = []
+    for asin, a in agg.items():
+        try:
+            conn.execute(f"""
+                INSERT INTO inventory_snapshots
+                    (snapshot_date, asin, sku, title, location, units_available, units_inbound,
+                     units_reserved, units_researching, units_unsellable, source)
+                VALUES (?,?,?,?,?,?,?,?,?,?,'upload')
+                ON CONFLICT(asin, location, snapshot_date) DO UPDATE SET {set_sql}
+            """, (snapshot_date, asin, a["sku"], a["title"], location, a["units_available"],
+                  a["units_inbound"], a["units_reserved"], a["units_researching"],
+                  a["units_unsellable"]))
+            written.append(asin)
+        except Exception as e:
+            warnings.append(f"Row skipped ({asin}/{location}): {e}")
+
+    if agg:
+        gone = sorted(a for (a,) in conn.execute(
+            "SELECT asin FROM inventory_snapshots "
+            "WHERE location=? AND snapshot_date=? AND source='upload'",
+            (location, snapshot_date)).fetchall() if a not in agg)
+        if gone:
+            listed = ", ".join(gone[:5]) + (", …" if len(gone) > 5 else "")
+            newer = conn.execute(
+                "SELECT MAX(snapshot_date) FROM inventory_snapshots "
+                "WHERE location=? AND snapshot_date>?", (location, snapshot_date)).fetchone()[0]
+            if newer:
+                warnings.append(
+                    f"{location} {snapshot_date}: {len(gone)} ASIN(s) from the earlier import of "
+                    f"this date are not in this file — kept, because {location} has a newer "
+                    f"report ({newer}): {listed}")
+            else:
+                conn.executemany(
+                    "DELETE FROM inventory_snapshots "
+                    "WHERE location=? AND snapshot_date=? AND asin=? AND source='upload'",
+                    [(location, snapshot_date, a) for a in gone])
+                warnings.append(
+                    f"{location} {snapshot_date}: {len(gone)} ASIN(s) from the earlier import of "
+                    f"this date are not in this file and were removed: {listed}. "
+                    f"If this was the wrong file, date or location, re-import the right report.")
+    return written
+
+
+_FBA_UPDATE_COLS = ("units_available", "units_inbound", "units_reserved",
+                    "units_researching", "units_unsellable")
+_AWD_SPM_UPDATE_COLS = ("units_available", "units_inbound")
+
 
 def import_fba_csv(file_obj, location: str, snapshot_date: str = None) -> tuple[int, list[str]]:
     """
-    Parse an Amazon FBA Manage Inventory Health CSV and upsert into inventory_snapshots.
-    location must be one of FBA_US, FBA_CA, FBA_UK.
+    Parse an Amazon "Manage FBA Inventory" report (one row per SKU) and set
+    inventory_snapshots for this location+date: one row per ASIN, summed over
+    its SKUs. location must be one of FBA_US, FBA_CA, FBA_UK.
+    Returns (ASINs imported, warnings).
     """
     if snapshot_date is None:
         snapshot_date = str(date.today())
@@ -97,47 +243,79 @@ def import_fba_csv(file_obj, location: str, snapshot_date: str = None) -> tuple[
         except (TypeError, ValueError):
             return 0
 
+    # Held by Amazon: a report without these columns says nothing about them,
+    # so they are stored as unknown (NULL), not as "0 held".
+    _held_src = {"units_researching": "afn-researching-quantity",
+                 "units_unsellable":  "afn-unsellable-quantity"}
+    _missing = [c for c in _held_src.values() if c not in df.columns]
+    if _missing:
+        warnings.append(f"No {' / '.join(_missing)} column in this report — units Amazon "
+                        f"holds there are recorded as unknown for {location} {snapshot_date}.")
+
+    def _held(row, field):
+        col = _held_src[field]
+        return _int(row.get(col, 0)) if col in df.columns else None
+
+    rows = []
+    for _, row in df.iterrows():
+        asin = _text(row.get("asin")).upper()
+        if not asin:
+            continue
+        rows.append(_sku_row(
+            asin, _text(row.get("sku")), _text(row.get("product-name")),
+            units_available=_int(row.get("afn-fulfillable-quantity", 0)),
+            units_inbound=(_int(row.get("afn-inbound-shipped-quantity", 0))
+                           + _int(row.get("afn-inbound-receiving-quantity", 0))),
+            units_reserved=_int(row.get("afn-reserved-quantity", 0)),
+            # Not stock you can sell: Amazon is searching for these units
+            # (researching) or holds them as damaged/defective (unsellable).
+            units_researching=_held(row, "units_researching"),
+            units_unsellable=_held(row, "units_unsellable"),
+            units_inbound_working=_int(row.get("afn-inbound-working-quantity", 0)),
+        ))
+    rows = _dedupe_skus(rows, warnings)
+    if not rows:
+        return 0, warnings
+
     conn = get_conn()
-    imported = 0
     with conn:
-        for _, row in df.iterrows():
-            asin = str(row.get("asin", "")).strip().upper()
-            if not asin or asin == "NAN":
+        written = _save_location_snapshot(conn, snapshot_date, location, rows, "fba",
+                                          _FBA_UPDATE_COLS, warnings)
+        # auto-populate sku_asin_map
+        for r in rows:
+            if not r["sku"]:
                 continue
-            sku   = str(row.get("sku", "") or "").strip()
-            title = str(row.get("product-name", "") or "").strip()
-            available = _int(row.get("afn-fulfillable-quantity", 0))
-            inbound   = (_int(row.get("afn-inbound-shipped-quantity", 0))
-                         + _int(row.get("afn-inbound-receiving-quantity", 0)))
-            reserved  = _int(row.get("afn-reserved-quantity", 0))
             try:
                 conn.execute("""
-                    INSERT INTO inventory_snapshots
-                        (snapshot_date, asin, sku, title, location, units_available, units_inbound, units_reserved, source)
-                    VALUES (?,?,?,?,?,?,?,?,'upload')
-                    ON CONFLICT(asin, location, snapshot_date) DO UPDATE SET
-                        sku=excluded.sku, title=excluded.title,
-                        units_available=excluded.units_available,
-                        units_inbound=excluded.units_inbound,
-                        units_reserved=excluded.units_reserved
-                """, (snapshot_date, asin, sku, title, location, available, inbound, reserved))
-                imported += 1
-                # auto-populate sku_asin_map
-                if sku:
-                    conn.execute("""
-                        INSERT OR IGNORE INTO sku_asin_map (sku, asin, title, source)
-                        VALUES (?, ?, ?, ?)
-                    """, (sku, asin, title, location))
+                    INSERT OR IGNORE INTO sku_asin_map (sku, asin, title, source)
+                    VALUES (?, ?, ?, ?)
+                """, (r["sku"], r["asin"], r["title"], location))
             except Exception as e:
-                warnings.append(f"Row skipped ({asin}): {e}")
+                warnings.append(f"SKU map skipped ({r['sku']}): {e}")
     conn.close()
-    return imported, warnings
+    return len(written), warnings
+
+
+def get_snapshot_held_units(location: str, snapshot_date: str) -> dict:
+    """What one imported report held for a location+date, from its per-SKU rows:
+    {"sku_rows", "researching", "unsellable"}. researching / unsellable are
+    None (unknown) when there are no per-SKU rows or the report had no such
+    column."""
+    conn = get_conn()
+    r = conn.execute("""
+        SELECT COUNT(*), SUM(units_researching), SUM(units_unsellable)
+        FROM inventory_snapshot_skus WHERE location=? AND snapshot_date=?
+    """, (location, str(snapshot_date))).fetchone()
+    conn.close()
+    return {"sku_rows": int(r[0] or 0),
+            "researching": None if r[1] is None else int(r[1]),
+            "unsellable": None if r[2] is None else int(r[2])}
 
 
 def import_awd_csv(file_obj, snapshot_date: str = None) -> tuple[int, list[str]]:
     """
     Parse an Amazon AWD inventory CSV (has 4-row metadata header before column names).
-    Creates AWD_US and AWD_CN rows per ASIN.
+    Creates AWD_US and AWD_CN rows per ASIN, summed over its SKUs.
     """
     if snapshot_date is None:
         snapshot_date = str(date.today())
@@ -169,28 +347,32 @@ def import_awd_csv(file_obj, snapshot_date: str = None) -> tuple[int, list[str]]
     df["_awd_cn"]      = _int("Available Units in AWD (CN)")
     df["_inbound_awd"] = _int("Inbound to AWD (units)")
 
+    rows = []
+    for _, row in df.iterrows():
+        asin = _text(row.get("ASIN")).upper()
+        if not asin:
+            continue
+        rows.append({"asin": asin, "sku": _text(row.get("SKU")),
+                     "title": _text(row.get("Product Name")),
+                     "us": int(row["_awd_us"]), "cn": int(row["_awd_cn"]),
+                     "inbound": int(row["_inbound_awd"])})
+    rows = _dedupe_skus(rows, warnings)
+    if not rows:
+        return 0, warnings
+
+    # Inbound to AWD lands in the US warehouse: counted on AWD_US only.
+    per_loc = {
+        "AWD_US": [_sku_row(r["asin"], r["sku"], r["title"],
+                            units_available=r["us"], units_inbound=r["inbound"]) for r in rows],
+        "AWD_CN": [_sku_row(r["asin"], r["sku"], r["title"],
+                            units_available=r["cn"]) for r in rows],
+    }
     conn = get_conn()
     imported = 0
     with conn:
-        for _, row in df.iterrows():
-            asin = str(row.get("ASIN", "")).strip().upper()
-            if not asin or asin == "NAN":
-                continue
-            sku   = str(row.get("SKU", "") or "").strip()
-            title = str(row.get("Product Name", "") or "").strip()
-            for loc, avail in [("AWD_US", int(row["_awd_us"])), ("AWD_CN", int(row["_awd_cn"]))]:
-                try:
-                    conn.execute("""
-                        INSERT INTO inventory_snapshots
-                            (snapshot_date, asin, sku, title, location, units_available, units_inbound, units_reserved, source)
-                        VALUES (?,?,?,?,?,?,?,?,'upload')
-                        ON CONFLICT(asin, location, snapshot_date) DO UPDATE SET
-                            units_available=excluded.units_available,
-                            units_inbound=excluded.units_inbound
-                    """, (snapshot_date, asin, sku, title, loc, avail, int(row["_inbound_awd"]) if loc == "AWD_US" else 0, 0))
-                    imported += 1
-                except Exception as e:
-                    warnings.append(f"AWD row skipped ({asin}/{loc}): {e}")
+        for loc, loc_rows in per_loc.items():
+            imported += len(_save_location_snapshot(conn, snapshot_date, loc, loc_rows, "awd",
+                                                    _AWD_SPM_UPDATE_COLS, warnings))
     conn.close()
     return imported, warnings
 
@@ -208,8 +390,9 @@ def _norm_sku(s) -> str:
 
 def import_spm_csv(file_obj, snapshot_date: str = None) -> tuple[int, list[str], list[str]]:
     """
-    Parse an SPM (UK 3PL) CSV. Returns (imported, warnings, unmapped_skus).
-    Unmapped SKUs need to be resolved via the sku_asin_map table.
+    Parse an SPM (UK 3PL) CSV. Returns (imported SKUs, warnings, unmapped_skus).
+    Unmapped SKUs need to be resolved via the sku_asin_map table. SKUs mapped
+    to the same ASIN are summed into that ASIN's 3PL_UK row.
     """
     if snapshot_date is None:
         snapshot_date = str(date.today())
@@ -239,32 +422,29 @@ def import_spm_csv(file_obj, snapshot_date: str = None) -> tuple[int, list[str],
         except (TypeError, ValueError):
             return 0
 
-    imported = 0
+    rows = []
     unmapped = []
-    with conn:
-        for _, row in df.iterrows():
-            sku = str(row.get("SKU", "")).strip()
-            if not sku:
-                continue
-            asin = sku_map.get(sku) or norm_map.get(_norm_sku(sku))
-            if not asin:
-                unmapped.append(sku)
-                continue
-            available = _int(row, "OnHand")
-            inbound   = _int(row, "InTransit") + _int(row, "OnOrder")
-            title     = str(row.get("Name", "") or "").strip()
-            try:
-                conn.execute("""
-                    INSERT INTO inventory_snapshots
-                        (snapshot_date, asin, sku, title, location, units_available, units_inbound, units_reserved, source)
-                    VALUES (?,?,?,?,?,?,?,?,'upload')
-                    ON CONFLICT(asin, location, snapshot_date) DO UPDATE SET
-                        units_available=excluded.units_available,
-                        units_inbound=excluded.units_inbound
-                """, (snapshot_date, asin, sku, title, "3PL_UK", available, inbound, 0))
-                imported += 1
-            except Exception as e:
-                warnings.append(f"SPM row skipped ({sku}): {e}")
+    for _, row in df.iterrows():
+        sku = _text(row.get("SKU"))
+        if not sku:
+            continue
+        asin = sku_map.get(sku) or norm_map.get(_norm_sku(sku))
+        if not asin:
+            unmapped.append(sku)
+            continue
+        rows.append(_sku_row(
+            asin, sku, _text(row.get("Name")),
+            units_available=_int(row, "OnHand"),
+            units_inbound=_int(row, "InTransit") + _int(row, "OnOrder"),
+        ))
+    rows = _dedupe_skus(rows, warnings)
+
+    imported = 0
+    if rows:
+        with conn:
+            written = set(_save_location_snapshot(conn, snapshot_date, "3PL_UK", rows, "spm",
+                                                  _AWD_SPM_UPDATE_COLS, warnings))
+        imported = sum(1 for r in rows if r["asin"] in written)
     conn.close()
     return imported, warnings, list(set(unmapped))
 
@@ -341,12 +521,16 @@ def save_sku_mapping(sku: str, asin: str, title: str = ""):
 def get_latest_inventory() -> pd.DataFrame:
     """
     Return one row per (asin, location) using the most recent snapshot_date.
-    Columns: asin, location, units_available, units_inbound, units_reserved, snapshot_date, title, sku
+    Columns: asin, location, units_available, units_inbound, units_reserved, snapshot_date, title, sku,
+             units_researching, units_unsellable (FBA only; 0 for reports imported before
+             they were stored — see _detail_snapshot_keys; NULL when the report had
+             no such column)
     """
     conn = get_conn()
     df = pd.read_sql_query("""
         SELECT s.asin, s.location, s.units_available, s.units_inbound,
-               s.units_reserved, s.snapshot_date, s.title, s.sku
+               s.units_reserved, s.snapshot_date, s.title, s.sku,
+               s.units_researching, s.units_unsellable
         FROM inventory_snapshots s
         INNER JOIN (
             SELECT asin, location, MAX(snapshot_date) AS max_date
@@ -451,7 +635,32 @@ def get_inventory_overview(cost_map: dict, avg_daily_sales: dict) -> pd.DataFram
             return round(total / velocity)
         pivot[col] = pivot.apply(_days, axis=1)
 
+    # Held by Amazon, per FBA location: units Amazon is researching (misplaced)
+    # or holds as unsellable. Not sellable stock — kept out of total_available,
+    # value and days. Known only where that report has per-SKU rows (reports
+    # imported before these were stored hold 0, which is not "nothing held")
+    # and had the column (NULL otherwise), so held_*/researching_* are
+    # NaN = unknown elsewhere.
+    known = _detail_snapshot_keys()
+    fba_inv = inv[inv["location"].isin(FBA_LOCATIONS)]
+    fba_inv = fba_inv[(fba_inv["location"] + "|" + fba_inv["snapshot_date"]).isin(known)]
+    for loc in FBA_LOCATIONS:
+        sub = fba_inv[fba_inv["location"] == loc].set_index("asin")
+        researching = pd.to_numeric(sub["units_researching"], errors="coerce")
+        unsellable  = pd.to_numeric(sub["units_unsellable"], errors="coerce")
+        pivot[f"researching_{loc.lower()}"] = pivot["asin"].map(researching)
+        pivot[f"held_{loc.lower()}"]        = pivot["asin"].map(researching + unsellable)
+
     return pivot
+
+
+def _detail_snapshot_keys() -> set[str]:
+    """'location|snapshot_date' of every report imported with per-SKU rows."""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT DISTINCT location, snapshot_date FROM inventory_snapshot_skus").fetchall()
+    conn.close()
+    return {f"{r[0]}|{r[1]}" for r in rows}
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -529,10 +738,24 @@ def get_inventory_alerts(overview: pd.DataFrame) -> list[dict]:
                                 "market": mkt, "days": days,
                                 "msg": f"🟡 {days}d left — plan & fund purchase now"})
 
+        # Units Amazon misplaced and is searching for. Usually clears (found
+        # or reimbursed); if it lingers, a case gets it moving.
+        for loc in FBA_LOCATIONS:
+            n = row.get(f"researching_{loc.lower()}")
+            if n is None or pd.isna(n) or n < ALERT_RESEARCH:
+                continue
+            n = int(n)
+            alerts.append({"level": "research", "asin": asin, "title": title,
+                           "market": LOCATIONS[loc]["marketplace"], "location": loc,
+                           "units": n, "days": None,
+                           "msg": f"🔎 {n} units in Amazon research at {LOCATIONS[loc]['label']} — "
+                                  f"open a case if it does not clear within ~2 weeks"})
+
         # Aging alert removed — days-of-stock calculation produces false positives
         # for new/seasonal products. Will be re-added using Amazon's actual
         # Inventory Age report (warehouse time per unit) when uploaded.
 
     # Note: imbalance/overstocked alert removed — inventory cannot be moved between marketplaces
 
-    return sorted(alerts, key=lambda a: {"critical": 0, "urgent": 1, "plan": 2, "imbalance": 3, "aging": 4}.get(a["level"], 5))
+    return sorted(alerts, key=lambda a: {"critical": 0, "urgent": 1, "plan": 2, "imbalance": 3, "aging": 4,
+                                             "research": 5}.get(a["level"], 6))

@@ -37,7 +37,7 @@ from db.inventory import (
     import_fba_csv, import_awd_csv, import_spm_csv, import_whcn_csv,
     upsert_manual_inventory, save_sku_mapping,
     get_inventory_overview, get_avg_daily_sales, get_inventory_alerts, get_sold_units,
-    get_latest_inventory, LOCATIONS, FBA_LOCATIONS,
+    get_latest_inventory, get_snapshot_held_units, LOCATIONS, FBA_LOCATIONS,
 )
 from db.importer import import_orders_csv, save_recommendation, save_recommendations_batch, update_recommendation_outcome
 from db.fba_fees import (
@@ -820,11 +820,28 @@ if _nav == "📦 Inventory":
                     ).fillna(0).astype(int)
                 )
 
+            # ── Held by Amazon (FBA: in research + unsellable) ────────────────
+            # Not sellable stock: shown beside Total, never added to it or to
+            # Value $. Known only for FBA reports imported with per-SKU detail
+            # (blank = unknown), and shown only when something is held.
+            _HELD_COL = "Held by Amazon"
+            _held_locs = [_l for _l in FBA_LOCATIONS
+                          if LOCATIONS[_l]["label"] in _active_cols
+                          and _overview.get(f"held_{_l.lower()}") is not None
+                          and _overview[f"held_{_l.lower()}"].notna().any()]
+            _held_cols = []
+            if _held_locs:
+                _overview[_HELD_COL] = _overview[
+                    [f"held_{_l.lower()}" for _l in _held_locs]].sum(axis=1, min_count=1)
+                if (_overview[_HELD_COL].fillna(0) > 0).any():
+                    _held_cols = [_HELD_COL]
+
             # Only show active (checked) cols + always-visible cols
             _sold_cols = (["Sold"] if _show_sold and "Sold" in _overview.columns else [])
             _show_cols = (["Image", "asin", "title"]
                           + [c for c in _active_cols if c in _overview.columns]
                           + ["Total"]
+                          + _held_cols
                           + _sold_cols
                           + ["Value $"])
 
@@ -855,14 +872,29 @@ if _nav == "📦 Inventory":
                     pass
                 return [""] * len(row)
 
+            # Units Amazon is searching for, worth a case if they linger
+            _research_alerts = [a for a in get_inventory_alerts(_overview)
+                                if a["level"] == "research"]
+            if _research_alerts:
+                st.warning("  \n".join(f"**{a['title']}** ({a['asin']}): {a['msg']}"
+                                        for a in _research_alerts))
+
+            _ovv_col_cfg = {
+                "Image":   st.column_config.ImageColumn("", width=55),
+                "asin":    st.column_config.TextColumn("ASIN", width=115),
+                "title":   st.column_config.TextColumn("Product", width=200),
+                "Value $": st.column_config.NumberColumn(format="$%d"),
+            }
+            if _held_cols:
+                _ovv_col_cfg[_HELD_COL] = st.column_config.NumberColumn(
+                    format="%d",
+                    help="Units Amazon is researching (misplaced) or holds as unsellable at "
+                         + ", ".join(LOCATIONS[_l]["label"] for _l in _held_locs)
+                         + ". Not counted in Total or Value $. Blank = not known "
+                           "(report imported before this was recorded, or without those columns).")
             _styler = _display_df.style.apply(_color_total_row, axis=1)
             st.dataframe(_styler, use_container_width=True, hide_index=True,
-                         column_config={
-                             "Image":   st.column_config.ImageColumn("", width=55),
-                             "asin":    st.column_config.TextColumn("ASIN", width=115),
-                             "title":   st.column_config.TextColumn("Product", width=200),
-                             "Value $": st.column_config.NumberColumn(format="$%d"),
-                         })
+                         column_config=_ovv_col_cfg)
 
     # ── UPLOAD DATA ───────────────────────────────────────────────────────────
     if _inv_nav == "📤 Upload Data":
@@ -881,7 +913,20 @@ if _nav == "📦 Inventory":
                 _f = st.file_uploader(_label, type=["csv", "txt"], key=f"fba_{_loc}")
                 if _f and st.button(f"Import {_label}", key=f"btn_fba_{_loc}"):
                     _n, _w = import_fba_csv(_f, _loc, _snap_date_upload)
-                    st.success(f"✅ {_n} ASINs imported.")
+                    if _n:
+                        _held = get_snapshot_held_units(_loc, _snap_date_upload)
+                        st.success(f"✅ {_n} ASINs imported from {_held['sku_rows']} SKU rows.")
+                        # None = the report had no such column (a warning says so)
+                        _held_parts = (
+                            ([f"{_held['researching']} units in research (misplaced)"]
+                             if _held["researching"] is not None else [])
+                            + ([f"{_held['unsellable']} unsellable"]
+                               if _held["unsellable"] is not None else []))
+                        if _held_parts:
+                            st.caption("Held by Amazon in this report: " + ", ".join(_held_parts)
+                                       + " — not counted as stock.")
+                    else:
+                        st.success(f"✅ {_n} ASINs imported.")
                     for w in _w: st.warning(w)
 
         st.divider()
@@ -920,12 +965,16 @@ if _nav == "📦 Inventory":
         # so the user can edit current values and re-upload.
         try:
             _spm_tconn = get_conn()
-            _spm_latest = _spm_tconn.execute(
-                "SELECT sku, title, units_available, units_inbound FROM inventory_snapshots "
+            _spm_q = (
+                "SELECT sku, title, units_available, units_inbound FROM {t} "
                 "WHERE location='3PL_UK' AND snapshot_date=("
                 "  SELECT MAX(snapshot_date) FROM inventory_snapshots WHERE location='3PL_UK') "
-                "AND sku IS NOT NULL AND TRIM(sku)!='' ORDER BY sku"
-            ).fetchall()
+                "AND sku IS NOT NULL AND TRIM(sku)!='' ORDER BY sku")
+            # That report's own per-SKU rows when it has them (SKUs sharing an
+            # ASIN are summed in inventory_snapshots), else the per-ASIN rows.
+            _spm_latest = (
+                _spm_tconn.execute(_spm_q.format(t="inventory_snapshot_skus")).fetchall()
+                or _spm_tconn.execute(_spm_q.format(t="inventory_snapshots")).fetchall())
             _spm_tconn.close()
             _spm_tmpl = [{"SKU": r["sku"], "Name": r["title"] or "",
                           "OnHand": int(r["units_available"] or 0),

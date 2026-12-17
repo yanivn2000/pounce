@@ -4,6 +4,7 @@ git_pull.sh
 __pycache__/
 *.pyc
 data/pounce.db
+data/pounce.db-*
 .claude/
 
 # Secrets — never commit credentials
