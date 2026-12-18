@@ -73,10 +73,13 @@ def import_bundle_csv(file_obj) -> tuple[int, list[str]]:
     )
     for _asin, _title in _asin_titles.items():
         try:
+            # products_catalog has no UNIQUE(asin), so INSERT OR IGNORE never
+            # ignored anything: every bundle upload added another copy.
             conn.execute("""
-                INSERT OR IGNORE INTO products_catalog (asin, name)
-                VALUES (?, ?)
-            """, (_asin, _title[:120] if _title else _asin))
+                INSERT INTO products_catalog (asin, name)
+                SELECT ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM products_catalog WHERE asin = ?)
+            """, (_asin, _title[:120] if _title else _asin, _asin))
         except Exception:
             pass
     try:
@@ -271,11 +274,15 @@ def fetch_bundle_images() -> dict[str, str]:
 
     conn = get_conn()
     # Find bundle ASINs that are missing image_url
+    # (one entry per ASIN even if the catalog holds several rows for it)
     rows = conn.execute("""
         SELECT b.bundle_asin
         FROM (SELECT DISTINCT bundle_asin FROM bundle_sales) b
-        LEFT JOIN products_catalog pc ON pc.asin = b.bundle_asin
-        WHERE pc.image_url IS NULL OR pc.image_url = ''
+        WHERE NOT EXISTS (
+            SELECT 1 FROM products_catalog pc
+            WHERE pc.asin = b.bundle_asin
+              AND pc.image_url IS NOT NULL AND pc.image_url != ''
+        )
     """).fetchall()
     missing = [r[0] for r in rows]
     conn.close()
@@ -290,8 +297,9 @@ def fetch_bundle_images() -> dict[str, str]:
                 with conn2:
                     # Ensure stub row exists first
                     conn2.execute(
-                        "INSERT OR IGNORE INTO products_catalog (asin, name) VALUES (?,?)",
-                        (asin, asin)
+                        "INSERT INTO products_catalog (asin, name) SELECT ?, ? "
+                        "WHERE NOT EXISTS (SELECT 1 FROM products_catalog WHERE asin = ?)",
+                        (asin, asin, asin)
                     )
                     conn2.execute(
                         "UPDATE products_catalog SET image_url = ? WHERE asin = ?",

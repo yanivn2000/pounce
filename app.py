@@ -69,7 +69,7 @@ from db.products_catalog import (
     get_items, upsert_item, delete_item,
     get_products_catalog, upsert_product_catalog, delete_product_catalog, delete_all_products_catalog,
     calc_product_cost,
-    import_items_csv, import_products_catalog_csv,
+    import_items_csv, import_products_catalog_csv, plan_catalog_save,
 )
 from db.productions import (
     get_productions, get_production, save_production, delete_production,
@@ -1549,7 +1549,7 @@ if _nav == "📦 Products" and _prof_nav == "📋 Products Catalog":
             "is_new_product",
             "carton_units", "carton_length_cm", "carton_width_cm", "carton_height_cm",
             "carton_nw_kg", "carton_gw_kg", "carton_cbm",
-            "notes", "part_id_1", "part_id_2",
+            "notes", "part_id_1", "part_id_2", "image_url",
         ]
         _prod_export_rows = []
         for _pe in _cat_list:
@@ -1570,8 +1570,11 @@ if _nav == "📦 Products" and _prof_nav == "📋 Products Catalog":
             "**Columns:** `asin`, `sku`, `upc`, `name`, `product_type`, "
             "`width_cm`, `length_cm`, `height_cm`, `is_new_product`, "
             "`carton_units`, `carton_length_cm`, `carton_width_cm`, `carton_height_cm`, "
-            "`carton_nw_kg`, `carton_gw_kg`, `carton_cbm`, `notes`  \n"
-            "**Component columns (optional):** `part_id_1`, `part_id_2`  — reference `items.part_id`, each contributes qty 1."
+            "`carton_nw_kg`, `carton_gw_kg`, `carton_cbm`, `notes`, `image_url`  \n"
+            "**Component columns (optional):** `part_id_1`, `part_id_2`  — reference `items.part_id`, each contributes qty 1.  \n"
+            "Existing products: only the columns in your file are updated — a column you leave out "
+            "keeps its saved value. A blank cell clears that field, except `image_url`: "
+            "a blank image keeps the saved one."
         )
         # ── Upload ────────────────────────────────────────────────────────────
         _cat_csv = st.file_uploader(
@@ -1582,6 +1585,8 @@ if _nav == "📦 Products" and _prof_nav == "📋 Products Catalog":
             _cat_n, _cat_warns = import_products_catalog_csv(_cat_csv)
             st.session_state["catalog_import_result"] = (_cat_n, _cat_warns)
             st.session_state["catalog_import_key"] += 1  # resets the uploader
+            st.session_state.pop("cat_state", None)      # table shows the imported data
+            st.session_state.pop("cat_ed", None)
             st.rerun()
         if st.session_state["catalog_import_result"] is not None:
             _cat_n, _cat_warns = st.session_state["catalog_import_result"]
@@ -1609,7 +1614,8 @@ if _nav == "📦 Products" and _prof_nav == "📋 Products Catalog":
 
     _part_id_opts = ["—"] + [i["part_id"] for i in _items_for_cat if i.get("part_id")]
 
-    if _CEST not in st.session_state:
+    if _CEST not in st.session_state or _CEST + "_orig" not in st.session_state:
+        st.session_state.pop(_CEK, None)
         _rows = []
         for _cp in _cat_list:
             _bd = calc_product_cost(_cp["id"])
@@ -1646,6 +1652,8 @@ if _nav == "📦 Products" and _prof_nav == "📋 Products Catalog":
                 "Landed ($)": round(_sf(_bd.get("landed_cost", 0) if _bd else 0), 2),
             })
         st.session_state[_CEST] = _rows
+        # as loaded — Save All writes only what differs from this
+        st.session_state[_CEST + "_orig"] = {r["_id"]: dict(r) for r in _rows}
 
     @st.fragment
     def _cat_editor_fragment():
@@ -1757,43 +1765,18 @@ if _nav == "📦 Products" and _prof_nav == "📋 Products Catalog":
         with _bc1:
             if st.button("💾 Save All", type="primary", key="cat_save_all"):
                 try:
-                    _rows_to_save = _eff_cat_rows()
-                    _orig_ids = {r["_id"] for r in _rows_to_save if r.get("_id")}
-                    _db_ids   = {p["id"] for p in get_products_catalog()}
-                    for _did in (_db_ids - _orig_ids):
+                    _upd, _ins, _dels = plan_catalog_save(
+                        st.session_state.get(_CEST + "_orig", {}), _eff_cat_rows())
+                    for _did in _dels:
                         delete_product_catalog(_did)
-                    for _r in _rows_to_save:
-                        if not str(_r.get("Name") or "").strip():
-                            continue
-                        _p1, _p2 = _r.get("Part 1"), _r.get("Part 2")
-                        upsert_product_catalog(
-                            data={
-                                "asin":             _r["ASIN"].strip().upper() or None,
-                                "sku":              _r["SKU"].strip() or None,
-                                "upc":              _r["UPC"].strip() or None,
-                                "name":             _r["Name"].strip(),
-                                "product_type":     _r["Type"] or None,
-                                "width_cm":         _r["W (cm)"] or None,
-                                "length_cm":        _r["L (cm)"] or None,
-                                "height_cm":        _r["H (cm)"] or None,
-                                "is_new_product":   1 if _r.get("New?") else 0,
-                                "notes":            _r["Notes"].strip() or None,
-                                "carton_units":     _r["Ctn Units"] or None,
-                                "carton_length_cm": _r["Ctn L"] or None,
-                                "carton_width_cm":  _r["Ctn W"] or None,
-                                "carton_height_cm": _r["Ctn H"] or None,
-                                "carton_nw_kg":     _r["NW (kg)"] or None,
-                                "carton_gw_kg":     _r["GW (kg)"] or None,
-                                "carton_cbm":       _r["CBM"] or None,
-                                "part_id_1": _p1 if _p1 and _p1 != "—" else None,
-                                "part_id_2": _p2 if _p2 and _p2 != "—" else None,
-                                "image_url": _r.get("Img URL", "").strip() or None,
-                            },
-                            product_id=_r.get("_id"),
-                        )
+                    for _pid, _data in _upd:
+                        upsert_product_catalog(data=_data, product_id=_pid)
+                    for _data in _ins:
+                        upsert_product_catalog(data=_data)
                     st.session_state.pop(_CEST, None)
                     st.session_state.pop(_CEK, None)
-                    st.success("✅ All products saved.")
+                    st.success(f"✅ Saved: {len(_upd)} changed, {len(_ins)} added, "
+                               f"{len(_dels)} deleted.")
                     st.rerun()
                 except Exception as _e:
                     st.error(f"Save failed: {_e}")
@@ -1843,6 +1826,7 @@ if _nav == "📦 Products" and _prof_nav == "📋 Products Catalog":
                 if _img_err:
                     st.warning(f"⚠️ Could not find image for: {', '.join(_img_err)}. Paste the URL manually in the Image URL column.")
             st.session_state.pop(_CEST, None)   # refresh catalog view
+            st.session_state.pop(_CEK, None)
             st.rerun()
     with _img_col2:
         st.caption(
@@ -4711,6 +4695,8 @@ if _nav == "📈 Sales Dashboard":
                     st.warning(w)
                 if _bn > 0:
                     st.success(f"✅ Imported {_bn} rows.")
+                    st.session_state.pop("cat_state", None)   # catalog may have new rows
+                    st.session_state.pop("cat_ed", None)
                     st.rerun()
                 else:
                     st.error("No rows imported. Check warnings above.")
@@ -4735,6 +4721,8 @@ if _nav == "📈 Sales Dashboard":
                             _bimg_results = fetch_bundle_images()
                         _bfound = sum(1 for v in _bimg_results.values() if v != "NOT_FOUND")
                         st.success(f"✅ Found {_bfound} / {len(_bimg_results)} images.")
+                        st.session_state.pop("cat_state", None)
+                        st.session_state.pop("cat_ed", None)
                         st.rerun()
 
             # ── Period selector ───────────────────────────────────────────────

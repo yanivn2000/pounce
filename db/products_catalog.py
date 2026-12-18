@@ -140,49 +140,155 @@ def get_products_catalog() -> list[dict]:
     return [dict(r) for r in rows]
 
 
+# Columns a caller may set through upsert_product_catalog, in INSERT order.
+_CATALOG_FIELDS = (
+    "asin", "sku", "upc", "name", "product_type",
+    "width_cm", "length_cm", "height_cm", "weight_gr",
+    "is_new_product", "notes",
+    "carton_units", "carton_length_cm", "carton_width_cm",
+    "carton_height_cm", "carton_nw_kg", "carton_gw_kg", "carton_cbm",
+    "part_id_1", "part_id_2", "image_url",
+)
+
+
 def upsert_product_catalog(data: dict, product_id: int | None = None) -> int:
+    """
+    Insert a product, or update product `product_id`.
+
+    An update writes only the keys present in `data`; every other column keeps
+    its stored value. A caller that does not know a field (a CSV without an
+    image_url column, the editor that has no weight column) therefore cannot
+    erase it. To clear a field, pass the key with None.
+    """
     conn = get_conn()
-    fields = (
-        data.get("asin"), data.get("sku"), data.get("upc"), data.get("name"),
-        data.get("product_type"),
-        data.get("width_cm"), data.get("length_cm"), data.get("height_cm"),
-        data.get("weight_gr"),
-        int(data.get("is_new_product", 0)), data.get("notes"),
-        data.get("carton_units"), data.get("carton_length_cm"),
-        data.get("carton_width_cm"), data.get("carton_height_cm"),
-        data.get("carton_nw_kg"), data.get("carton_gw_kg"), data.get("carton_cbm"),
-        data.get("part_id_1"), data.get("part_id_2"),
-        data.get("image_url"),
-    )
     with conn:
         if product_id:
-            conn.execute("""
-                UPDATE products_catalog
-                SET asin=?, sku=?, upc=?, name=?, product_type=?,
-                    width_cm=?, length_cm=?, height_cm=?, weight_gr=?,
-                    is_new_product=?, notes=?,
-                    carton_units=?, carton_length_cm=?, carton_width_cm=?,
-                    carton_height_cm=?, carton_nw_kg=?, carton_gw_kg=?, carton_cbm=?,
-                    part_id_1=?, part_id_2=?,
-                    image_url=?,
-                    updated_at=datetime('now')
-                WHERE id=?
-            """, (*fields, product_id))
+            keys = [k for k in _CATALOG_FIELDS if k in data]
+            vals = [int(data[k] or 0) if k == "is_new_product" else data[k] for k in keys]
+            sets = "".join(f"{k}=?, " for k in keys)
+            conn.execute(
+                f"UPDATE products_catalog SET {sets}updated_at=datetime('now') WHERE id=?",
+                (*vals, product_id),
+            )
             result_id = product_id
         else:
-            cur = conn.execute("""
-                INSERT INTO products_catalog
-                    (asin, sku, upc, name, product_type,
-                     width_cm, length_cm, height_cm, weight_gr,
-                     is_new_product, notes,
-                     carton_units, carton_length_cm, carton_width_cm,
-                     carton_height_cm, carton_nw_kg, carton_gw_kg, carton_cbm,
-                     part_id_1, part_id_2, image_url)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, fields)
+            fields = tuple(
+                int(data.get(k) or 0) if k == "is_new_product" else data.get(k)
+                for k in _CATALOG_FIELDS
+            )
+            cur = conn.execute(
+                f"INSERT INTO products_catalog ({', '.join(_CATALOG_FIELDS)}) "
+                f"VALUES ({', '.join('?' * len(_CATALOG_FIELDS))})",
+                fields,
+            )
             result_id = cur.lastrowid
     conn.close()
     return result_id
+
+
+def _ed_text(v):
+    if v is None or (isinstance(v, float) and v != v):
+        return None
+    s = str(v).strip()
+    return s or None
+
+
+def _ed_num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if f != f or f == 0 else f
+
+
+def _ed_int(v):
+    f = _ed_num(v)
+    return int(f) if f is not None else None
+
+
+def _ed_bool(v):
+    if v is None or (isinstance(v, float) and v != v):
+        return 0
+    if isinstance(v, str):
+        return 1 if v.strip().lower() in ("1", "true", "yes") else 0
+    return 1 if v else 0
+
+
+def _ed_part(v):
+    s = _ed_text(v)
+    return None if s in (None, "—") else s
+
+
+# Catalog editor column → (products_catalog column, cell → stored value).
+# The same conversion the editor's Save All has always used.
+EDITOR_FIELDS = {
+    "ASIN":      ("asin",             lambda v: (_ed_text(v) or "").upper() or None),
+    "SKU":       ("sku",              _ed_text),
+    "UPC":       ("upc",              _ed_text),
+    "Name":      ("name",             _ed_text),
+    "Type":      ("product_type",     _ed_text),
+    "W (cm)":    ("width_cm",         _ed_num),
+    "L (cm)":    ("length_cm",        _ed_num),
+    "H (cm)":    ("height_cm",        _ed_num),
+    "New?":      ("is_new_product",   _ed_bool),
+    "Notes":     ("notes",            _ed_text),
+    "Ctn Units": ("carton_units",     _ed_int),
+    "Ctn L":     ("carton_length_cm", _ed_num),
+    "Ctn W":     ("carton_width_cm",  _ed_num),
+    "Ctn H":     ("carton_height_cm", _ed_num),
+    "NW (kg)":   ("carton_nw_kg",     _ed_num),
+    "GW (kg)":   ("carton_gw_kg",     _ed_num),
+    "CBM":       ("carton_cbm",       _ed_num),
+    "Part 1":    ("part_id_1",        _ed_part),
+    "Part 2":    ("part_id_2",        _ed_part),
+    "Img URL":   ("image_url",        _ed_text),
+}
+
+
+def _editor_row_to_data(row: dict) -> dict:
+    return {col: conv(row.get(label)) for label, (col, conv) in EDITOR_FIELDS.items()}
+
+
+def plan_catalog_save(original: dict, rows: list[dict]):
+    """
+    Work out what the catalog editor's Save All must write.
+
+    original: {product id: editor row} as loaded when the table was built.
+    rows:     the editor's rows now (edits applied, deleted rows gone, new rows
+              with _id None).
+
+    Returns (updates, inserts, deletes):
+      updates — [(id, {column: value})] only the fields the user changed;
+      inserts — [data] for new rows that have a name;
+      deletes — ids the user removed from the table.
+
+    The table is a copy taken when the page loaded. Writing every row from it
+    put back whatever it held then: images fetched since, a CSV import, a
+    product added from Bundles were erased or deleted by the next save. Only
+    the user's own changes are written now; a product the table never showed
+    is never deleted.
+    """
+    updates, inserts, seen = [], [], set()
+    for r in rows:
+        pid = r.get("_id")
+        if pid is not None:
+            seen.add(pid)
+        data = _editor_row_to_data(r)
+        if not data["name"]:
+            continue                      # a nameless row is neither saved nor deleted
+        if pid is None:
+            inserts.append(data)
+            continue
+        before = original.get(pid)
+        if before is None:
+            updates.append((pid, data))
+            continue
+        old = _editor_row_to_data(before)
+        changed = {k: v for k, v in data.items() if v != old[k]}
+        if changed:
+            updates.append((pid, changed))
+    deletes = [pid for pid in original if pid not in seen]
+    return updates, inserts, deletes
 
 
 def delete_product_catalog(product_id: int):
@@ -447,6 +553,8 @@ def import_products_catalog_csv(file_obj) -> tuple[int, list[str]]:
         return 0, [f"Failed to read CSV: {e}"]
 
     df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
+    _dup_cols = sorted(set(df.columns[df.columns.duplicated()]))
+    df = df.loc[:, ~df.columns.duplicated()]      # 'Image URL' + 'image_url' → keep the first
 
     if "name" not in df.columns:
         return 0, ["Missing required column: 'name'"]
@@ -457,6 +565,8 @@ def import_products_catalog_csv(file_obj) -> tuple[int, list[str]]:
     item_map = {i["name"].lower(): i["id"] for i in items_list}
 
     warnings: list[str] = []
+    if _dup_cols:
+        warnings.append(f"Column(s) appear twice in the file: {', '.join(_dup_cols)} — the first one was used.")
     saved = 0
 
     def _f(row, col, default=0.0):
@@ -473,6 +583,7 @@ def import_products_catalog_csv(file_obj) -> tuple[int, list[str]]:
     # Group rows by (asin, name) key to accumulate components
     conn = get_conn()
     processed: dict[str, int] = {}  # key → product_id
+    claimed: set[int] = set()       # catalog ids this file already updated
 
     # Build item lookup: part_id → part_id (validate existence)
     valid_part_ids = {i["part_id"] for i in get_items() if i.get("part_id")}
@@ -484,15 +595,24 @@ def import_products_catalog_csv(file_obj) -> tuple[int, list[str]]:
         asin = (_s(row, "asin") or "").strip().upper() or None
 
         # Find existing product by ASIN then name
+        # (the catalog can hold several rows per ASIN: prefer the one whose name
+        # matches most exactly, then one this file has not updated yet, then the
+        # oldest. Stored names may carry a trailing space; the file's are stripped.)
         existing_id = None
         if asin:
-            r = conn.execute("SELECT id FROM products_catalog WHERE asin=?", (asin,)).fetchone()
-            if r:
-                existing_id = r[0]
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM products_catalog WHERE asin=? "
+                "ORDER BY name=? DESC, TRIM(name)=? DESC, LOWER(TRIM(name))=LOWER(?) DESC, id",
+                (asin, name, name, name)).fetchall()]
+            existing_id = next((i for i in ids if i not in claimed), ids[0] if ids else None)
         if existing_id is None:
-            r = conn.execute("SELECT id FROM products_catalog WHERE LOWER(name)=LOWER(?)", (name,)).fetchone()
-            if r:
-                existing_id = r[0]
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM products_catalog WHERE LOWER(TRIM(name))=LOWER(?) "
+                "ORDER BY name=? DESC, TRIM(name)=? DESC, id",
+                (name, name, name)).fetchall()]
+            existing_id = next((i for i in ids if i not in claimed), ids[0] if ids else None)
+        if existing_id is not None:
+            claimed.add(existing_id)
 
         # Validate part_id references
         p1_raw = _s(row, "part_id_1")
@@ -525,7 +645,22 @@ def import_products_catalog_csv(file_obj) -> tuple[int, list[str]]:
             "carton_cbm":         _f(row, "carton_cbm") or None,
             "part_id_1":      p1,
             "part_id_2":      p2,
+            "image_url":      _s(row, "image_url"),
         }
+        if existing_id is not None:
+            # Update only what the file carries: a column the CSV does not
+            # have keeps its stored value (older exports had no image_url, so
+            # a round trip used to erase every image). A blank image_url cell
+            # also keeps the stored image — images are fetched, not typed;
+            # clear one in the editor.
+            data = {k: v for k, v in data.items() if k == "name" or k in df.columns}
+            if not data.get("image_url"):
+                data.pop("image_url", None)
+            # an unknown part id is ignored (as the warning says), not cleared
+            if p1_raw and not p1:
+                data.pop("part_id_1", None)
+            if p2_raw and not p2:
+                data.pop("part_id_2", None)
         try:
             upsert_product_catalog(data, product_id=existing_id)
             saved += 1
