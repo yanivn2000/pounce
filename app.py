@@ -310,6 +310,9 @@ _NAV_PAGES = [
     ("Inventory", "stock", "Stock overview", "warehouse",
      "Sellable stock per ASIN at FBA, AWD, 3PL UK and the China warehouse, plus cartons "
      "ready to ship and draft (not yet sent) shipments."),
+    ("Inventory", "stock-outs", "Stock-outs", "remove_shopping_cart",
+     "Sales lost because stock ran out or ran short, all year, and what is out or running "
+     "short now."),
     ("Inventory", "aged-stock", "Aged stock", "hourglass_bottom",
      "Units already charged the 365+ day long-term storage fee, and units approaching it."),
     ("Inventory", "stock-upload", "Upload stock reports", "upload_file",
@@ -637,10 +640,582 @@ _page_header(_nav_section, _nav_title, _nav_subtitle)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# STOCK-OUTS — shared by Inventory › Stock-outs, Units sold and the Occasion planner
+# ══════════════════════════════════════════════════════════════════════════════
+# db/stockouts.py finds sales drops caused by stock (cached; owner marks applied).
+_SO_MKT = {"amazon.com": "US", "amazon.ca": "CA", "amazon.co.uk": "UK"}
+_SO_CONF = {"high": 3, "medium": 2, "low": 1}
+_SO_STOCK_CAUSES = ("stockout", "rationing")
+_SO_STOCK_WORDS = {"out": "out (report)", "maybe_out": "maybe out (between reports)",
+                   "low": "short", "in": "in stock", "ok": "not shown short (a loose bound only)",
+                   "none": "not known"}
+_SO_GREY_SHARE = 0.25     # Units sold: a cell is grey when stock cost at least this share of it
+
+
+def _so_get():
+    """The stock-out detector's result, or None when it can't run — the calling
+    screen then carries on without stock marks (the error is kept for the page)."""
+    try:
+        from db.stockouts import get_stockouts
+        st.session_state.pop("_so_error", None)
+        return get_stockouts()
+    except Exception as _e:                      # never break a sales screen over it
+        st.session_state["_so_error"] = f"{type(_e).__name__}: {_e}"
+        return None
+
+
+def _so_events(res, causes=_SO_STOCK_CAUSES, min_conf="medium"):
+    """Events of these causes at or above this confidence."""
+    need = _SO_CONF[min_conf]
+    return [e for e in (res or {}).get("events", [])
+            if e.get("cause") in causes and _SO_CONF.get(e.get("confidence"), 0) >= need]
+
+
+def _so_lost(ev, lo=None, hi=None) -> float:
+    """Units lost over the event's days inside [lo, hi] (ISO dates, inclusive):
+    expected − sold per day, the same sum as the event's own lost units."""
+    return sum(float(e) - float(a or 0) for d, e, a in ev.get("days_detail", [])
+               if e is not None and (lo is None or d >= lo) and (hi is None or d <= hi))
+
+
+def _so_now(res, mkts, causes=_SO_STOCK_CAUSES, min_conf="medium"):
+    """The detector's "now" rows of these marketplaces as (held, short).
+    held = sales held back by stock now: a stock-out or rationing that passes the Cause
+    and Min confidence filters, or stock a report or the stock curve shows out with no
+    drop seen yet — less what you marked not stock.
+    short = stock the reports show short: running short, and the rows the filters or your
+    ✘ keep out of held while the reports still show their stock short or out (status
+    'out_not_counted'). Units sold, the Stock-outs page and the planner all count "now"
+    through this."""
+    held, short = [], []
+    need = _SO_CONF[min_conf]
+    for r in (res or {}).get("now", []):
+        s_ = r.get("status")
+        if r["marketplace"] not in mkts or s_ == "long_out_no_estimate":
+            continue
+        if s_ in _SO_STOCK_CAUSES:
+            ok = s_ in causes and _SO_CONF.get(r.get("confidence"), 0) >= need
+        else:
+            ok = s_ in ("out_no_drop_yet", "projected_out")
+        if ok and r.get("owner_mark") != "not_stock":
+            held.append(r)
+        elif s_ == "running_short" or r.get("stock_state") == "low":
+            short.append(dict(r, status="running_short"))
+        elif r.get("stock_state") in ("out", "maybe_out"):
+            short.append(dict(r, status="out_not_counted"))
+    return held, short
+
+
+def _so_day_lost(res, min_conf="medium"):
+    """{(asin, marketplace): {day: units lost}} on the days of stock-caused drops."""
+    out = {}
+    for ev in _so_events(res, min_conf=min_conf):
+        per = out.setdefault((str(ev["asin"]).upper(), ev["marketplace"]), {})
+        for d, e, a in ev.get("days_detail", []):
+            if e is not None:
+                per[d] = per.get(d, 0.0) + float(e) - float(a or 0)
+    return out
+
+
+def _so_short_date(iso) -> str:
+    try:
+        return date.fromisoformat(str(iso)[:10]).strftime("%-d %b")
+    except ValueError:
+        return str(iso)
+
+
+def _so_report_text(lr) -> str:
+    """A report reading as 'day · available / inbound / reserved'."""
+    if not lr:
+        return "—"
+    return (f"{lr.get('day')} · {lr.get('available')} avail / {lr.get('inbound')} inbound / "
+            f"{lr.get('reserved')} reserved")
+
+
+def _so_stock_days_text(counts) -> str:
+    """The detector's 'out 10, none 3' in words: 'out (report) 10 · no report 3'."""
+    parts = []
+    for p in str(counts or "").split(","):
+        k, _, n = p.strip().rpartition(" ")
+        if k:
+            parts.append(f"{_SO_STOCK_WORDS.get(k, k)} {n}")
+    return " · ".join(parts)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB — STOCK-OUTS (sales lost because stock ran out or was rationed)
+# ══════════════════════════════════════════════════════════════════════════════
+if _page == "stock-outs":
+    import altair as _so_alt
+    from functools import partial as _so_partial
+    from db.stockouts import add_mark as _so_add_mark, delete_mark as _so_del_mark, \
+        get_marks as _so_get_marks, DROP_BASIS as _SO_BASIS
+
+    _so = _so_get()
+    if _so is None:
+        st.error("📉 The stock-out detector could not run: "
+                 + st.session_state.get("_so_error", "unknown error"))
+    else:
+        _so_today = date.today()
+        _so_data_to = (_so.get("meta") or {}).get("data_to") or _so_today.isoformat()
+        _STATUS = {
+            "stockout":             "🔴 Out — sales far below normal",
+            "rationing":            "🟠 Short — sales held down",
+            "out_no_drop_yet":      "🔴 Out (no drop seen yet)",
+            "projected_out":        "🟠 Projected out",
+            "running_short":        "🟡 Running short",
+            "out_not_counted":      "🟡 Out or projected out — not counted (filters or your ✘)",
+            "long_out_no_estimate": "⚫ Out for months",
+        }
+        _CAUSE = {"stockout": "Stock-out", "rationing": "Rationing", "unknown_drop": "Not put on stock"}
+
+        def _so_cause(e):
+            """The drop's cause in words; a drop not put on stock says why."""
+            if e.get("cause") != "unknown_drop":
+                return _CAUSE.get(e.get("cause"), e.get("cause"))
+            return {"stock_on_hand": "Not stock (stock on hand)",
+                    "owner": "Not stock (your ✘)"}.get(e.get("drop_basis"), "Unclear (stock not known)")
+        _OWNER = {"stock": "✔ stock", "not_stock": "✘ not stock"}
+
+        # ── Filters ──────────────────────────────────────────────────────────
+        _f1, _f2, _f3, _f4 = st.columns([1.2, 1.6, 1.2, 1])
+        with _f1:
+            _so_mk = st.multiselect("Marketplace", list(_SO_MKT), default=list(_SO_MKT),
+                                    format_func=_SO_MKT.get, key="so_mkt")
+        with _f2:
+            _so_season_y = _so_today.year if _so_today >= date(_so_today.year, 11, 1) \
+                else _so_today.year - 1
+            _so_presets = {
+                "Last 90 days": (_so_today - timedelta(days=90), _so_today),
+                f"Season {_so_season_y} (1 Nov – 21 Dec)":
+                    (date(_so_season_y, 11, 1), date(_so_season_y, 12, 21)),
+                "Year to date": (date(_so_today.year, 1, 1), _so_today),
+                "All": (None, None),
+                "Custom…": None,
+            }
+            _so_p = st.selectbox("Period", list(_so_presets), key="so_period")
+            if _so_presets[_so_p] is None:
+                _so_rng = st.date_input("From – to", value=(_so_today - timedelta(days=90),
+                                                            _so_today), key="so_range")
+                _so_rng = tuple(_so_rng) if isinstance(_so_rng, (list, tuple)) else (_so_rng,)
+                if len(_so_rng) == 2:
+                    _so_lo, _so_hi = _so_rng
+                else:                                    # only the first day picked so far
+                    _so_lo, _so_hi = (_so_rng[0] if _so_rng else None), _so_today
+                    st.caption("Pick the end date — showing up to today meanwhile.")
+            else:
+                _so_lo, _so_hi = _so_presets[_so_p]
+        _so_lo_s = _so_lo.isoformat() if _so_lo else None
+        _so_hi_s = _so_hi.isoformat() if _so_hi else None
+        with _f3:
+            _so_causes = st.multiselect("Cause", ["stockout", "rationing"],
+                                        default=["stockout", "rationing"],
+                                        format_func=_CAUSE.get, key="so_cause")
+        with _f4:
+            _so_minc = st.selectbox(
+                "Min confidence", ["medium", "high", "low"], key="so_conf",
+                help="High: the reports show the stock out on most of the drop's days (a report "
+                     "also covers up to 3 weeks before it), a note says it ran out, short stock "
+                     "with a price rise or an ads-off note, or your ✔. Medium: stock "
+                     "reconstructed between reports (a restock may have landed), stock short with "
+                     "sales near zero, or a deep sales-only drop. Low: sales only, or short stock "
+                     "/ a price rise with nothing else behind it.")
+        _so_names = {}
+        for _r in _so["events"] + _so["now"] + _so.get("suppressed", []):
+            _so_names.setdefault(str(_r["asin"]).upper(), _r.get("name") or _r["asin"])
+        _so_prod = st.multiselect(
+            "Product", sorted(_so_names, key=lambda a: str(_so_names[a]).lower()),
+            format_func=lambda a: f"{str(_so_names[a])[:60]} · {a}", key="so_prod",
+            placeholder="All products")
+        _so_causes_t = tuple(_so_causes) or ("none",)
+
+        def _so_keep(r):
+            return (r["marketplace"] in _so_mk
+                    and (not _so_prod or str(r["asin"]).upper() in _so_prod))
+
+        def _so_in_period(r):
+            return ((_so_hi_s is None or str(r["start"]) <= _so_hi_s)
+                    and (_so_lo_s is None or str(r["end"]) >= _so_lo_s))
+
+        _so_ev = [e for e in _so_events(_so, _so_causes_t, _so_minc)
+                  if _so_keep(e) and _so_in_period(e)]
+        _so_held, _so_short = _so_now(_so, _so_mk, _so_causes_t, _so_minc)
+        _so_held = [r for r in _so_held if _so_keep(r)]
+        _so_short = [r for r in _so_short if _so_keep(r)]
+        _so_long = [r for r in _so["now"] if r.get("status") == "long_out_no_estimate" and _so_keep(r)]
+
+        # ── KPI tiles ────────────────────────────────────────────────────────
+        _so_lost_p = sum(_so_lost(e, _so_lo_s, _so_hi_s) for e in _so_ev)
+        _so_by_conf = {c: sum(_so_lost(e, _so_lo_s, _so_hi_s) for e in _so_ev if e["confidence"] == c)
+                       for c in ("high", "medium", "low")}
+        _k1, _k2, _k3, _k4, _k5 = st.columns(5)
+        _k1.metric("Units lost in period", f"{_so_lost_p:,.0f}",
+                   help=" · ".join(f"{c} {v:,.0f}" for c, v in _so_by_conf.items()
+                                   if _SO_CONF[c] >= _SO_CONF[_so_minc])
+                        + ". Gross: some buyers took a sibling product instead, so the business "
+                          "lost less.")
+        _k2.metric("Drops", f"{len(_so_ev):,}")
+        _k3.metric("Products affected", f"{len({str(e['asin']).upper() for e in _so_ev}):,}")
+        _so_held_a = {str(r['asin']).upper() for r in _so_held}
+        _so_short_a = {str(r['asin']).upper() for r in _so_short} - _so_held_a
+        _k4.metric("Held back by stock now", f"{len(_so_held_a):,}",
+                   help=f"Products whose sales are held back by stock today, counting stock out "
+                        f"with no drop seen yet ({len(_so_held)} product × marketplace rows). "
+                        f"{len(_so_short_a)} other products have stock running short. At the "
+                        "default filters (medium confidence, both causes) this is the count in the "
+                        "Units sold banner.")
+        _k5.metric("Lost per day now", f"{sum(float(r.get('lost_per_day_7d') or 0) for r in _so_held):,.0f}",
+                   help="Expected minus sold per day over the last 7 days, for what stock holds "
+                        "back now.")
+
+        # ── Now ──────────────────────────────────────────────────────────────
+        st.markdown("##### Held back or running short now")
+        _so_now_rows = sorted(_so_held, key=lambda r: -float(r.get("lost_per_day_7d") or 0)) + _so_short
+        if not _so_now_rows:
+            st.caption("Nothing is out or running short right now for these filters.")
+        else:
+            st.dataframe(pd.DataFrame([{
+                "Product":       str(r.get("name") or r["asin"])[:48],
+                "ASIN":          r["asin"],
+                "Mkt":           _SO_MKT.get(r["marketplace"], r["marketplace"]),
+                "Status":        _STATUS.get(r.get("status"), r.get("status")),
+                "Since":         r.get("since") or "—",
+                "Lost so far":   r.get("lost_so_far"),
+                "Lost/day":      r.get("lost_per_day_7d"),
+                "Expected/day":  r.get("expected_per_day"),
+                "Stock now (≥)": r.get("stock_now_low"),
+                "Cover days":    r.get("cover_days"),
+                "Last report":   _so_report_text(r.get("last_report")),
+            } for r in _so_now_rows]), use_container_width=True, hide_index=True,
+                column_config={
+                    "Lost so far":   st.column_config.NumberColumn(format="%d"),
+                    "Lost/day":      st.column_config.NumberColumn(format="%.1f"),
+                    "Expected/day":  st.column_config.NumberColumn(format="%.1f"),
+                    "Stock now (≥)": st.column_config.NumberColumn(
+                        format="%d", help="At least this many units: the last report less what "
+                                          "sold since (stock that arrived since is not known)."),
+                    "Cover days":    st.column_config.NumberColumn(format="%.0f"),
+                    "Last report":   st.column_config.TextColumn(width="medium"),
+                })
+            st.caption(f"Data to {_so_data_to}. Cause and Min confidence filter the 🔴/🟠 rows "
+                       "that come from a drop; one they (or your ✘) leave out is still listed 🟡 "
+                       "while the reports show its stock short or out, but not counted. Out or "
+                       "projected out with no drop yet is counted whatever the filters.")
+        if _so_long:
+            with st.expander(f"Out for months: no loss estimated ({len(_so_long)}) — phase-out?"):
+                st.dataframe(pd.DataFrame([{
+                    "Product": str(r.get("name") or r["asin"])[:48], "ASIN": r["asin"],
+                    "Mkt": _SO_MKT.get(r["marketplace"], r["marketplace"]),
+                    "Out since": r.get("since") or "—", "Last sale": r.get("last_sale") or "—",
+                    "Last report": _so_report_text(r.get("last_report")),
+                } for r in _so_long]), use_container_width=True, hide_index=True)
+                st.caption("Out since = the start of the stretch the stock reports show out; a "
+                           "product that ran out before the first report shows the earliest day "
+                           "the reports reach.")
+
+        # ── Lost units by month: the drops below, their days inside the period ─
+        _so_macc = {}
+        for _e in _so_ev:
+            for _d, _x, _a in _e.get("days_detail", []):
+                if _x is None or (_so_lo_s and _d < _so_lo_s) or (_so_hi_s and _d > _so_hi_s):
+                    continue
+                _k = (_d[:7], _CAUSE[_e["cause"]], _SO_MKT[_e["marketplace"]])
+                _so_macc[_k] = _so_macc.get(_k, 0.0) + float(_x) - float(_a or 0)
+        if _so_macc:
+            st.markdown("##### Units lost by month")
+            _so_m = pd.DataFrame([{"month": k[0], "Cause": k[1], "Mkt": k[2], "lost_units": v}
+                                  for k, v in _so_macc.items()])
+            st.altair_chart(
+                _so_alt.Chart(_so_m).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+                    x=_so_alt.X("month:N", title=None, sort="ascending"),
+                    y=_so_alt.Y("sum(lost_units):Q", title="Units lost"),
+                    color=_so_alt.Color("Cause:N", scale=_so_alt.Scale(
+                        domain=["Stock-out", "Rationing"], range=["#57606a", "#bf8700"]),
+                        legend=_so_alt.Legend(orient="top", title=None)),
+                    tooltip=["month:N", "Cause:N",
+                             _so_alt.Tooltip("sum(lost_units):Q", title="Units lost", format=",.0f")],
+                ).properties(height=220), use_container_width=True)
+            st.caption("The drops in the table below, counting only their days inside the period: "
+                       "the bars add up to 'Units lost in period'.")
+
+        # ── Drops: three tables, one drill-down ─────────────────────────────
+        # A selection is remembered as the drop itself (product, marketplace, days), not as a
+        # row number: filters re-sort the tables and a mark moves a drop between them.
+        _so_sig = abs(hash((tuple(_so_mk), _so_lo_s, _so_hi_s, _so_causes_t, _so_minc,
+                            tuple(_so_prod)))) % 10 ** 8
+        _so_ver = st.session_state.get("so_ver", 0)
+        _so_tver = st.session_state.setdefault("so_tver", {})
+
+        def _so_id(e):
+            return {"asin": str(e["asin"]).upper(), "mkt": e["marketplace"],
+                    "start": e["start"], "end": e["end"]}
+
+        def _so_pick(name, tkey, ikey):
+            _v = st.session_state.get(tkey)
+            try:
+                _rows = list(_v["selection"]["rows"])
+            except (KeyError, TypeError):
+                _rows = list(getattr(getattr(_v, "selection", None), "rows", None) or [])
+            _ids = st.session_state.get(ikey) or []
+            if _rows and _rows[0] < len(_ids):
+                st.session_state["so_sel"], st.session_state["so_sel_tbl"] = _ids[_rows[0]], name
+                _tv = st.session_state.setdefault("so_tver", {})
+                for _o in ("stock", "onhand", "unclear", "ignored"):   # clear the other tables'
+                    if _o != name:                                    # highlighted row
+                        _tv[_o] = _tv.get(_o, 0) + 1
+            elif st.session_state.get("so_sel_tbl") == name:
+                st.session_state["so_sel"] = None
+
+        def _so_same(a, b):
+            return (a is not None and b is not None and str(a["asin"]).upper() == str(b["asin"]).upper()
+                    and a["marketplace"] == b["marketplace"] and a["start"] == b["start"])
+
+        def _so_find(sel):
+            if not sel:
+                return None
+            _c = [e for e in _so["events"] + _so.get("suppressed", [])
+                  if str(e["asin"]).upper() == sel["asin"] and e["marketplace"] == sel["mkt"]
+                  and e["start"] <= sel["end"] and sel["start"] <= e["end"]]
+            _x = [e for e in _c if e["start"] == sel["start"]]
+            return (_x or sorted(_c, key=lambda e: e["start"]) or [None])[0]
+
+        def _so_drill(_e):
+            _mkt_lbl = _SO_MKT.get(_e["marketplace"], _e["marketplace"])
+            st.markdown(f"**{_e.get('name') or _e['asin']}** · {_e['asin']} · {_mkt_lbl} · "
+                        f"{_e['start']} → {_e['end']}"
+                        + (" (still going on)" if _e.get("ongoing") else "")
+                        + f" · {_so_cause(_e)}, {_e['confidence']} confidence"
+                        + (" · ignored: " + _e["suppressed_reason"] if _e.get("suppressed_reason") else ""))
+            if st.button("Close", key="so_close"):
+                st.session_state["so_sel"] = None
+                st.session_state["so_ver"] = _so_ver + 1
+                st.rerun()
+            # Sold per day ±30 days around the drop vs expected on its days
+            _d0 = (date.fromisoformat(_e["start"]) - timedelta(days=30)).isoformat()
+            _d1 = min((date.fromisoformat(_e["end"]) + timedelta(days=30)).isoformat(), _so_data_to)
+            _c = get_conn()
+            try:
+                _sold = pd.read_sql_query(
+                    "SELECT substr(order_date,1,10) AS day, SUM(quantity) AS units "
+                    "FROM orders WHERE UPPER(asin) = ? AND marketplace = ? "
+                    "AND COALESCE(order_status,'') <> 'Cancelled' "
+                    "AND substr(order_date,1,10) BETWEEN ? AND ? GROUP BY 1",
+                    _c, params=(str(_e["asin"]).upper(), _e["marketplace"], _d0, _d1))
+            finally:
+                _c.close()
+            _ser = (pd.DataFrame({"day": pd.date_range(_d0, _d1, freq="D").strftime("%Y-%m-%d")})
+                    .merge(_sold, on="day", how="left").fillna({"units": 0}))
+            _ser["What"] = "Sold"
+            _exp = pd.DataFrame([{"day": d, "units": float(x), "What": "Expected"}
+                                 for d, x, _a in _e.get("days_detail", []) if x is not None],
+                                columns=["day", "units", "What"])
+            _plot = pd.concat([_ser, _exp], ignore_index=True)
+            _plot["day"] = pd.to_datetime(_plot["day"])
+            _band = pd.DataFrame({"a": [pd.Timestamp(_e["start"])], "b": [pd.Timestamp(_e["end"])]})
+            st.altair_chart(
+                (_so_alt.Chart(_band).mark_rect(color="#d8dee4", opacity=0.6).encode(x="a:T", x2="b:T")
+                 + _so_alt.Chart(_plot).mark_line(strokeWidth=2).encode(
+                     x=_so_alt.X("day:T", title=None),
+                     y=_so_alt.Y("units:Q", title="Units per day"),
+                     color=_so_alt.Color("What:N", scale=_so_alt.Scale(
+                         domain=["Sold", "Expected"], range=["#24292f", "#bf8700"]),
+                         legend=_so_alt.Legend(orient="top", title=None)),
+                     strokeDash=_so_alt.StrokeDash("What:N", scale=_so_alt.Scale(
+                         domain=["Sold", "Expected"], range=[[1, 0], [5, 3]]), legend=None),
+                     tooltip=[_so_alt.Tooltip("day:T", format="%d %b %Y"), "What:N",
+                              _so_alt.Tooltip("units:Q", format=",.1f")]))
+                .properties(height=220), use_container_width=True)
+            st.caption(f"Shaded = the drop. Sold is shown to {_so_data_to} (the last complete day). "
+                       "Expected = this product's usual share of its marketplace × what its peers "
+                       "sold that day.")
+            if _e.get("stock_days"):
+                st.markdown("Stock on these days: " + _so_stock_days_text(_e["stock_days"]))
+            _sr = _e.get("stock_reports") or []
+            if isinstance(_sr, str):
+                _sr = [_sr]
+            if _sr:
+                st.code("\n".join(str(x) for x in _sr), language=None)
+            if _e.get("evidence"):
+                st.caption(_e["evidence"])
+            # The owner's verdict: overrides the detector on these days of this product + marketplace
+            _ikey = "_".join((str(_e["asin"]).upper(), _e["marketplace"], _e["start"]))
+            if _e.get("owner_mark"):
+                _m1, _m2 = st.columns([3, 1])
+                _m1.info("You marked these days **" + ("stock" if _e["owner_mark"] == "stock" else "not stock")
+                         + "**: " + (f"counted as stock-caused ({_so_cause(_e)})"
+                                     if _e["owner_mark"] == "stock" else "not counted as stock"))
+                if _m2.button("Remove my mark", key=f"so_unmark_{_e.get('mark_id')}"):
+                    _so_del_mark(_e["mark_id"])
+                    st.session_state["so_ver"] = _so_ver + 1
+                    st.rerun()
+            else:
+                _m1, _m2, _m3 = st.columns([1, 1, 2])
+                _so_note = _m3.text_input("Note (optional)", key=f"so_note_{_ikey}",
+                                          label_visibility="collapsed", placeholder="Note (optional)")
+                for _col, _verdict, _lbl in ((_m1, "stock", "✔ It was stock"),
+                                             (_m2, "not_stock", "✘ Not stock")):
+                    if _col.button(_lbl, key=f"so_mark_{_verdict}_{_ikey}"):
+                        _so_add_mark(_e["asin"], _e["marketplace"], _e["start"], _e["end"],
+                                     _verdict, _so_note, open_end=bool(_e.get("ongoing")),
+                                     detected=("stock" if _e.get("detected_cause", _e["cause"])
+                                               in _SO_STOCK_CAUSES else "unknown"))
+                        st.session_state["so_ver"] = _so_ver + 1
+                        st.rerun()
+                if _e.get("ongoing"):
+                    st.caption("The drop is still going on: your mark also covers the days it adds, "
+                               "as long as the detector still reads it the same way.")
+
+        _so_sel_e = _so_find(st.session_state.get("so_sel"))
+
+        def _so_table(name, evs, rows):
+            """A selectable table of drops; the selected drop opens under the table that holds
+            it now (a mark can move it from one table to another)."""
+            _tkey = f"so_tbl_{name}_{_so_sig}_{_so_ver}_{_so_tver.get(name, 0)}"
+            _ikey = f"so_ids_{name}"
+            st.session_state[_ikey] = [_so_id(e) for e in evs]
+            _df = pd.DataFrame(rows)
+            st.dataframe(
+                _df, use_container_width=True, hide_index=True, key=_tkey,
+                on_select=_so_partial(_so_pick, name, _tkey, _ikey), selection_mode="single-row",
+                column_config={
+                    **{c: st.column_config.NumberColumn(format="%d")
+                       for c in ("Expected", "Sold", "Lost", "In period") if c in _df.columns},
+                    "Evidence": st.column_config.TextColumn(width="large"),
+                })
+            if any(_so_same(_so_sel_e, e) for e in evs):
+                _so_drill(_so_sel_e)
+            return _df
+
+        def _so_row(e, extra=()):
+            _r = {
+                "Product":  str(e.get("name") or e["asin"])[:44],
+                "ASIN":     e["asin"],
+                "Mkt":      _SO_MKT.get(e["marketplace"], e["marketplace"]),
+                "From":     e["start"], "To": e["end"], "Days": e["days"],
+                "Expected": e["expected_units"], "Sold": e["actual_units"], "Lost": e["lost_units"],
+            }
+            if "period" in extra:
+                _r["In period"] = round(_so_lost(e, _so_lo_s, _so_hi_s), 1)
+            if "cause" in extra:
+                _r["Cause"] = _so_cause(e)
+            _r["Confidence"] = e["confidence"]
+            if "why" in extra:
+                _r["Why not stock"] = _SO_BASIS.get(e.get("drop_basis"), "—")
+            _r["Owner"] = _OWNER.get(e.get("owner_mark"), "")
+            if "now" in extra:
+                _r["Now"] = "ongoing" if e.get("ongoing") else (e.get("recovery") or "")
+            if "ignored" in extra:
+                _r["Why ignored"] = e.get("suppressed_reason") or ""
+            _r["Evidence"] = e.get("evidence") or ""
+            return _r
+
+        _so_unk = sorted([e for e in _so["events"] if e["cause"] == "unknown_drop"
+                          and _so_keep(e) and _so_in_period(e)],
+                         key=lambda e: -float(e["lost_units"]))
+        _so_onhand = [e for e in _so_unk if e.get("drop_basis") in ("stock_on_hand", "owner")]
+        _so_unclear = [e for e in _so_unk if e.get("drop_basis") not in ("stock_on_hand", "owner")]
+        _so_sup = [e for e in _so.get("suppressed", []) if _so_keep(e) and _so_in_period(e)]
+
+        st.markdown("##### Drops caused by stock")
+        if st.session_state.get("so_sel") and _so_sel_e is None:
+            st.caption("The drop you selected is no longer in the data (new orders or reports "
+                       "re-cut it); select it again.")
+            st.session_state["so_sel"] = None                 # said once
+        elif _so_sel_e is not None and not any(_so_same(_so_sel_e, e) for e in
+                                               _so_ev + _so_onhand + _so_unclear + _so_sup):
+            st.caption(f"The drop you selected ({_so_sel_e.get('name') or _so_sel_e['asin']}, "
+                       f"{_so_sel_e['start']} → {_so_sel_e['end']}) is hidden by the filters.")
+        _so_clip = bool(_so_lo_s or _so_hi_s)
+        if not _so_ev:
+            st.caption("No stock-caused drops for these filters.")
+        else:
+            _so_ev.sort(key=lambda e: -_so_lost(e, _so_lo_s, _so_hi_s))
+            _so_df = _so_table("stock", _so_ev, [_so_row(e, ("period", "cause", "now") if _so_clip
+                                                          else ("cause", "now")) for e in _so_ev])
+            st.download_button(
+                "⬇️ Download these drops (CSV)", _so_df.to_csv(index=False).encode("utf-8"),
+                "stock_drops.csv", "text/csv", key="so_dl")
+            st.caption("Select a row to see its days and the stock reports around it, and to mark "
+                       "whether it really was stock."
+                       + (" Lost = the whole drop; In period = its days inside the period."
+                          if _so_clip else ""))
+
+        # ── Drops not attributed to stock, and drops ignored around a gifting day ─
+        for _nm, _evs, _lbl, _why in (
+                ("onhand", _so_onhand,
+                 f"Drops not caused by stock ({len(_so_onhand)}) — stock on hand, or you marked "
+                 "them ✘: check ads, price, listing, competition", True),
+                ("unclear", _so_unclear,
+                 f"Drops not attributed to stock ({len(_so_unclear)}) — stock not known on those "
+                 "days, or unclear between reports", True)):
+            with st.expander(_lbl, expanded=any(_so_same(_so_sel_e, e) for e in _evs)):
+                if _evs:
+                    _so_table(_nm, _evs, [_so_row(e, ("why",) if _why else ()) for e in _evs])
+                    st.caption("Select a row to open it; ✔ It was stock counts it as a stock-out.")
+                else:
+                    st.caption("None for these filters.")
+        with st.expander(f"Ignored drops around a gifting day ({len(_so_sup)})",
+                         expanded=any(_so_same(_so_sel_e, e) for e in _so_sup)):
+            if _so_sup:
+                _so_table("ignored", _so_sup, [_so_row(e, ("cause", "ignored")) for e in _so_sup])
+                st.caption("Sales usually fall right after a gifting day (and from the last "
+                           "delivery day just before it), so these are not counted unless you "
+                           "mark one ✔ It was stock.")
+            else:
+                st.caption("None for these filters.")
+
+        # ── Your marks ────────────────────────────────────────────────────────
+        _so_marks = _so_get_marks()
+        if _so_marks:
+            with st.expander(f"Your marks ({len(_so_marks)})"):
+                for _mk in reversed(_so_marks):
+                    _c1, _c2 = st.columns([6, 1])
+                    _c1.markdown(
+                        f"{_OWNER.get(_mk['verdict'], _mk['verdict'])} · "
+                        f"{_so_names.get(str(_mk['asin']).upper(), _mk['asin'])} · {_mk['asin']} · "
+                        f"{_SO_MKT.get(_mk['marketplace'], _mk['marketplace'])} · {_mk['date_from']} → "
+                        f"{_mk['date_to']}" + (" and on, while that drop lasts" if _mk.get("open_end") else "")
+                        + (f" · _{_mk['note']}_" if _mk.get("note") else ""))
+                    if _c2.button("Remove", key=f"so_unmark_list_{_mk['id']}"):
+                        _so_del_mark(_mk["id"])
+                        st.session_state["so_ver"] = _so_ver + 1
+                        st.rerun()
+
+        # ── Limitations ──────────────────────────────────────────────────────
+        _so_c = get_conn()
+        try:
+            _so_rep = _so_c.execute(
+                "SELECT COUNT(DISTINCT snapshot_date), MIN(snapshot_date) FROM inventory_snapshots "
+                "WHERE location IN ('FBA_US','FBA_CA','FBA_UK')").fetchone()
+        finally:
+            _so_c.close()
+        st.info(
+            "**How to read this page.** "
+            f"Stock is known from {(_so_rep[0] or 0):,} FBA report dates"
+            + (f" since {_so_short_date(_so_rep[1])} {str(_so_rep[1])[:4]}" if _so_rep[1] else "")
+            + "; between reports it is reconstructed (a floor counted down from one report, a "
+            "ceiling counted back from the next), so when a restock landed in between its day is "
+            "unknown and those stock-outs are *medium*. Drops more than 3 weeks before the first "
+            "report are judged from sales alone and are at most *medium* (unless a note says it ran "
+            "out, or you mark it). Canada rows that copy US stock (Remote Fulfillment) are treated "
+            "as selling from US stock. Lost units are gross: some buyers took a sibling product "
+            "instead. Rationing = sales fell partway while stock was short (*high* with a price "
+            "rise or an ads-off note, *low* with neither), or a price rise with no stock data "
+            "(*low*); a *low* one may be chance. Drops right after a gifting day (22 Dec – 7 Jan; from 3 days "
+            "before to 6 days after Valentine's, Mother's, Father's and Grandparents Day) are "
+            "ignored unless stock was shown out or sales fell below 30% of normal. Your ✔/✘ marks "
+            "override the detector on the days you mark, for that product and marketplace; a mark "
+            "on a drop still going on also covers the days it adds. Daily stock from the Amazon "
+            "Inventory Ledger would give every stock-out an exact day."
+        )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # TAB — OCCASIONS (Occasion Runway)
 # ══════════════════════════════════════════════════════════════════════════════
 if _page == "occasions":
-    from db.occasions import build_occasion_runway, stock_now, _REGION_FLAG
+    from db.occasions import build_occasion_runway, stock_now, _REGION_FLAG, OCCASIONS
+    from db.stockouts import SEASON_CUTOFF as _OC_SEASON_CUTOFF
 
     _oc1, _oc2, _oc3 = st.columns(3)
     with _oc1:
@@ -859,6 +1434,40 @@ if _page == "occasions":
                 )
             st.divider()
 
+        # Units lost to stock-outs around the same occasion last year: last
+        # year's sales of a product that ran out understate what it can sell.
+        _oc_so = _so_get()
+        _oc_so_by = {}
+        for _ev in (_so_events(_oc_so) if _oc_so else []):
+            _oc_so_by.setdefault((str(_ev["asin"]).upper(), _ev["marketplace"]), []).append(_ev)
+
+        if _oc_so is None and st.session_state.get("_so_error"):
+            st.caption("⚠️ 'Lost last year' is not shown: the stock-out detector could not run "
+                       f"(see {_nav_where('stock-outs')}).")
+
+        def _oc_lost_ly(asin, occ):
+            """Units lost to stock (out or short) in the 30 days before this occasion last
+            year — to 21 Dec for Christmas, after which orders don't arrive in time — in the
+            US / CA / UK marketplaces that hold it. None when nothing was lost."""
+            _tot = 0.0
+            _y = date.fromisoformat(occ["date"]).year - 1
+            for _mk, _reg in _SO_MKT.items():
+                if _reg not in occ["regions"]:
+                    continue
+                try:
+                    _d = OCCASIONS[occ["occasion"]][1](_y, _reg)
+                except Exception:
+                    _d = None
+                if not _d:
+                    continue
+                _hi = _d - timedelta(days=1)
+                if occ["occasion"] == "christmas":
+                    _hi = min(_hi, date(_y, *_OC_SEASON_CUTOFF))
+                _lo = _hi - timedelta(days=29)
+                for _ev in _oc_so_by.get((str(asin).upper(), _mk), []):
+                    _tot += _so_lost(_ev, _lo.isoformat(), _hi.isoformat())
+            return round(_tot) if _tot >= 0.5 else None
+
         # Full per-occasion detail
         for o in _runway:
             _lbl, _clr = _OS[o["order_status"]]
@@ -870,6 +1479,8 @@ if _page == "occasions":
                     st.caption("No live products tagged to this occasion.")
                     continue
                 _rows = []
+                _oc_ly_on = _oc_so is not None and any(r in o["regions"] for r in _SO_MKT.values())
+                _ly = {it["asin"]: _oc_lost_ly(it["asin"], o) for it in o["items"]} if _oc_ly_on else {}
                 for it in o["items"]:
                     _rows.append({
                         "":          ("🔴" if it["short_for_occasion"] else
@@ -883,6 +1494,7 @@ if _page == "occasions":
                         "Runs out":  it["stockout_date"] or "—",
                         **({"Drafts needed by": it["drafts_needed_by"] or "—"}
                            if _oc_has_drafts else {}),
+                        **({"Lost last year": _ly.get(it["asin"])} if _oc_ly_on else {}),
                     })
                 st.dataframe(
                     pd.DataFrame(_rows), use_container_width=True, hide_index=True,
@@ -892,6 +1504,14 @@ if _page == "occasions":
                         "Drafts":     st.column_config.NumberColumn(format="%d"),
                         "Sales/day":  st.column_config.NumberColumn(format="%.2f"),
                         "Days cover": st.column_config.NumberColumn(format="%d"),
+                        "Lost last year": st.column_config.NumberColumn(
+                            format="%d",
+                            help="Units this product could not sell because stock ran out or was "
+                                 "short, in the 30 days before this occasion last year (to 21 Dec "
+                                 "for Christmas), in the US / CA / UK marketplaces that hold it — "
+                                 "an estimate, before buyers who took a sibling instead. Add it to "
+                                 "last year's units around this occasion when sizing the order: it "
+                                 "is not in Sales/day or Runs out. Details: Inventory › Stock-outs."),
                     },
                 )
                 st.caption(
@@ -5368,6 +5988,81 @@ if _page in ("units-sold", "bundles", "themes", "geography"):
                     _note_part = f" · {_note}" if _note else ""
                     _last_change_map[str(_r["asin"])] = f"{_r['log_date']} · {_r['change_type']}{_note_part}"
 
+                # ── Stock-limited days (Inventory › Stock-outs) ───────────────────
+                # A cell is grey when stock cost it a real share of its sales: the units
+                # lost that day (any day of that week) in the marketplaces shown are at
+                # least _SO_GREY_SHARE of what it sold plus what it lost.
+                _so_res = _so_get()
+                _so_mkts = [sel_market] if sel_market else list(_SO_MKT)
+                _so_dl = _so_day_lost(_so_res) if _so_res else {}
+                _so_cells = set()
+                if _so_dl:
+                    _so_span_n = 7 if view_mode == "Weekly" else 1
+                    for _i, _a in enumerate(matrix["asin"].astype(str)):
+                        _au = _a.upper()
+                        _dls = [_so_dl[(_au, _m)] for _m in _so_mkts if (_au, _m) in _so_dl]
+                        if not _dls:
+                            continue
+                        for _c in date_cols:
+                            try:
+                                _c0 = date.fromisoformat(str(_c)[:10])
+                            except ValueError:
+                                continue
+                            _lost = sum(_dl.get((_c0 + timedelta(days=_k)).isoformat(), 0.0)
+                                        for _dl in _dls for _k in range(_so_span_n))
+                            if _lost <= 0:
+                                continue
+                            _units = pd.to_numeric(matrix[_c].iloc[_i], errors="coerce")
+                            _units = 0.0 if pd.isna(_units) else max(float(_units), 0.0)
+                            if _lost >= _SO_GREY_SHARE * (_units + _lost):
+                                _so_cells.add((_a, _c))
+                _so_held, _so_short = _so_now(_so_res, _so_mkts) if _so_res else ([], [])
+                _so_held_by, _so_short_by, _so_ev_by = {}, {}, {}
+                for _r in _so_held:
+                    _so_held_by.setdefault(str(_r["asin"]).upper(), []).append(_r)
+                for _r in _so_short:
+                    _so_short_by.setdefault(str(_r["asin"]).upper(), []).append(_r)
+                for _ev in (_so_events(_so_res) if _so_res else []):
+                    if _ev["marketplace"] in _so_mkts:
+                        _so_ev_by.setdefault(str(_ev["asin"]).upper(), []).append(_ev)
+                _SO_NOW_LBL = {"stockout": "out", "out_no_drop_yet": "out",
+                               "projected_out": "projected out", "rationing": "short"}
+                _SO_SEV = {"stockout": 0, "out_no_drop_yet": 1, "projected_out": 2, "rationing": 3}
+
+                def _so_stock_text(asin) -> str:
+                    _au = str(asin).upper()
+                    _held = sorted(_so_held_by.get(_au, []),
+                                   key=lambda r: (_SO_SEV.get(r.get("status"), 9),
+                                                  -float(r.get("lost_per_day_7d") or 0)))
+                    if _held:
+                        _r = _held[0]
+                        _t = (f"🔻 {_SO_MKT.get(_r['marketplace'], '')} "
+                              f"{_SO_NOW_LBL.get(_r.get('status'), _r.get('status'))}")
+                        if _r.get("since"):
+                            _t += f" since {_so_short_date(_r['since'])}"
+                        if float(_r.get("lost_so_far") or 0) >= 1:
+                            _t += f" · ~{float(_r['lost_so_far']):,.0f} lost"
+                        return _t + (f" (+{len(_held) - 1} mkt)" if len(_held) > 1 else "")
+                    _last = ""
+                    _evs = [e for e in _so_ev_by.get(_au, []) if e["end"] >= _cutoff_d.isoformat()]
+                    if _evs:
+                        _e = max(_evs, key=lambda e: e["end"])
+                        _what = "out" if _e["cause"] == "stockout" else "short"
+                        _when = (f"since {_so_short_date(_e['start'])} (ongoing)" if _e.get("ongoing")
+                                 else f"{_so_short_date(_e['start'])}–{_so_short_date(_e['end'])}")
+                        _last = (f"{_SO_MKT.get(_e['marketplace'], '')} {_what} {_when}"
+                                 f" · ~{float(_e['lost_units']):,.0f} lost")
+                    _sh = _so_short_by.get(_au)
+                    if _sh:
+                        _parts = []
+                        for _st, _w in (("running_short", "running short"),
+                                        ("out_not_counted", "out, not counted (your ✘ or low confidence)")):
+                            _ms = sorted(_SO_MKT.get(r["marketplace"], "") for r in _sh if r["status"] == _st)
+                            if _ms:
+                                _parts.append(f"{', '.join(_ms)} {_w}")
+                        return "🟡 " + "; ".join(_parts) + (f"; last {_last}" if _last else "")
+                    return _last
+
                 # Freeze asin + title by setting them as the DataFrame index
                 display = matrix.set_index(["asin", "title"])
 
@@ -5403,6 +6098,9 @@ if _page in ("units-sold", "bundles", "themes", "geography"):
                 asin_row_totals = _totals_src[date_cols].sum(axis=1).astype(int)
                 _lc_pos = display_marked.columns.get_loc("Last Change")
                 display_marked.insert(_lc_pos + 1, "Total", asin_row_totals.values)
+                if _so_res is not None:
+                    display_marked.insert(_lc_pos + 1, "Stock", [
+                        _so_stock_text(asin) for asin, _ in display_marked.index])
 
                 col_cfg = {
                     "Image":       st.column_config.ImageColumn("",           width=55),
@@ -5410,6 +6108,10 @@ if _page in ("units-sold", "bundles", "themes", "geography"):
                     "title":       st.column_config.TextColumn("Title",       width=200),
                     "Last Change": st.column_config.TextColumn("Last Change", width=220),
                     "Total":       st.column_config.NumberColumn("Total",      width=90),
+                    "Stock":       st.column_config.TextColumn(
+                        "Stock", width=210,
+                        help="Out or short now, or the last stock-caused drop in the period "
+                             "(Inventory › Stock-outs). Grey cells = sales held back by stock."),
                 }
                 # ── Per-column tooltips: the exact date window each column covers ──
                 # (_cutoff_d / _cov are computed above, next to the caption)
@@ -5451,6 +6153,7 @@ if _page in ("units-sold", "bundles", "themes", "geography"):
                     [{
                         "Image":       "",
                         "Last Change": "",
+                        **({"Stock": ""} if _so_res is not None else {}),
                         "Total":       _grand_total,
                         **{col: _col_sums[col] for col in date_cols},
                     }],
@@ -5506,7 +6209,60 @@ if _page in ("units-sold", "bundles", "themes", "geography"):
                                     col_loc = styles.columns.get_loc(col)
                                     if styles.iloc[pos, col_loc] == "":
                                         styles.iloc[pos, col_loc] = "background-color:#fff3b0;color:#7d4e00;font-weight:700"
+                    # Stock-limited cells: grey wins over the change colours (the drop
+                    # is explained), a change-log day keeps its yellow
+                    if _so_cells:
+                        _yellow = "background-color:#fff3b0;color:#7d4e00;font-weight:700"
+                        for pos, (asin, _title) in enumerate(df.index):
+                            if pos == 0:
+                                continue
+                            for col in date_cols:
+                                if col in df.columns and (str(asin), col) in _so_cells:
+                                    col_loc = styles.columns.get_loc(col)
+                                    if styles.iloc[pos, col_loc] != _yellow:
+                                        styles.iloc[pos, col_loc] = (
+                                            "background-color:#d8dee4;color:#57606a;"
+                                            "font-weight:600")
                     return styles
+
+                # ── Held back by stock now (banner) ───────────────────────────────
+                # Every product stock holds back in the marketplaces shown (same count as
+                # Inventory › Stock-outs), not only those with a row: a product fully out
+                # may have sold nothing in the period.
+                _so_q = _asin_search.strip().upper()
+                _so_vis = [r for r in _so_held
+                           if not _so_q or _so_q in str(r["asin"]).upper()
+                           or _so_q in str(r.get("name") or "").upper()]
+                if _so_vis:
+                    _so_by_m = {}
+                    for _r in _so_vis:
+                        _so_by_m.setdefault(_SO_MKT.get(_r["marketplace"], _r["marketplace"]),
+                                            set()).add(str(_r["asin"]).upper())
+                    _so_lpd = sum(float(r.get("lost_per_day_7d") or 0) for r in _so_vis)
+                    _so_vis_a = {str(r["asin"]).upper() for r in _so_vis}
+                    _so_norow = _so_vis_a - set(matrix["asin"].astype(str).str.upper())
+                    _so_n_he = ("מוצר <b>אחד</b>" if len(_so_vis_a) == 1
+                                else f"<b>{len(_so_vis_a)}</b> מוצרים")
+                    _so_norow_he = ("" if not _so_norow else
+                                    "; לאחד מהם אין שורה בטבלה כי לא מכר כלום בתקופה"
+                                    if len(_so_norow) == 1 else
+                                    f"; ל-<b>{len(_so_norow)}</b> מהם אין שורה בטבלה כי לא מכרו כלום בתקופה")
+                    _so_cell_he = "שבוע" if view_mode == "Weekly" else "יום"
+                    st.markdown(
+                        f"<div dir='rtl' style='border-right:4px solid #57606a;background:#f6f8fa;"
+                        f"padding:6px 12px;margin:0 0 0.5rem;font-size:0.86rem'>📦 מוגבלים במלאי "
+                        f"עכשיו: {_so_n_he} ("
+                        + " · ".join(f"<bdi>{_m} {len(_v)}</bdi>" for _m, _v in sorted(_so_by_m.items()))
+                        + f"), בערך <b><bdi>{_so_lpd:,.0f}</bdi></b> יחידות ליום שלא נמכרות"
+                        + _so_norow_he
+                        + f". תא אפור = {_so_cell_he} שבו מחסור במלאי (אזל או נמוך) עלה למוצר רבע "
+                        "מהמכירות או יותר. פירוט, ואפשרות לסמן אם הירידה באמת נבעה מהמלאי, ב-"
+                        f"<bdi>{_nav_where('stock-outs')}</bdi>.</div>",
+                        unsafe_allow_html=True,
+                    )
+                elif _so_res is None and st.session_state.get("_so_error"):
+                    st.caption("⚠️ Stock-out marks are not shown: the stock-out detector could not "
+                               f"run (see {_nav_where('stock-outs')}).")
 
                 # ── Single dataframe: totals row + all data rows ───────────────────
                 styled = display_with_totals.style.apply(_color_matrix, axis=None)
@@ -5549,7 +6305,9 @@ if _page in ("units-sold", "bundles", "themes", "geography"):
                         "🔴 Red = sold fewer (e.g. <b>−5</b> = 5 fewer) &nbsp;·&nbsp; "
                         "⬜ White 0 = same as last year &nbsp;·&nbsp; "
                         "Same week = shifted by exactly 364 days (52 weeks)"
-                        "</p>",
+                        + (" &nbsp;·&nbsp; ⬜ Grey = this year's sales held back by stock (any day "
+                           "of the week)" if _so_cells else "")
+                        + "</p>",
                         unsafe_allow_html=True
                     )
                 else:
@@ -5558,7 +6316,11 @@ if _page in ("units-sold", "bundles", "themes", "geography"):
                         f"<p style='font-size:0.78rem;color:#888;margin-top:6px;'>"
                         f"🟢 Green = &gt;+{threshold}% vs {period} &nbsp;·&nbsp; "
                         f"🔴 Red = &gt;−{threshold}% vs {period}"
-                        f"</p>",
+                        + (" &nbsp;·&nbsp; ⬜ Grey = sales held back by stock"
+                           + (" (any day of the week)" if view_mode == "Weekly" else "")
+                           + (" in US / CA / UK" if not sel_market else "")
+                           if _so_cells else "")
+                        + "</p>",
                         unsafe_allow_html=True
                     )
 

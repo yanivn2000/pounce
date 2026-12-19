@@ -299,7 +299,55 @@ def init_db():
     init_storage_fees_table(conn)
     _migrate_campaign_manager(conn)
     _migrate_campaign_targets_v2(conn)
+    _migrate_stockout_marks(conn)
     conn.close()
+
+
+def _migrate_stockout_marks(conn: sqlite3.Connection):
+    """Owner verdicts on Inventory › Stock-outs (db/stockouts.py): a period of one
+    ASIN x marketplace marked 'stock' or 'not_stock' overrides the detector's cause."""
+    cols_ddl = """
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,   -- never reused: a stale button can't hit a newer mark
+            asin        TEXT NOT NULL,
+            marketplace TEXT NOT NULL,
+            date_from   TEXT NOT NULL,
+            date_to     TEXT NOT NULL,
+            verdict     TEXT NOT NULL CHECK(verdict IN ('stock','not_stock')),
+            note        TEXT,
+            created_at  TEXT DEFAULT (datetime('now')),
+            open_end    INTEGER NOT NULL DEFAULT 0,          -- 1: also covers the days a still-going drop adds
+            detected    TEXT                                 -- the detector's reading when marked: stock / unknown
+    """
+    keep = ("id", "asin", "marketplace", "date_from", "date_to", "verdict", "note", "created_at",
+            "open_end", "detected")
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='stockout_marks'").fetchone()
+    if row is None:
+        conn.execute(f"CREATE TABLE stockout_marks ({cols_ddl})")
+        conn.commit()
+        return
+    have = [r[1] for r in conn.execute("PRAGMA table_info(stockout_marks)")]
+    if "AUTOINCREMENT" in (row[0] or "").upper() and all(c in have for c in keep):
+        return
+    # An early version of the table: rebuild it with the current columns, keeping its rows
+    # and making sure ids already used are never handed out again.
+    common = [c for c in keep if c in have]
+    if conn.in_transaction:
+        conn.commit()
+    try:
+        conn.execute("BEGIN")
+        conn.execute(f"CREATE TABLE stockout_marks_new ({cols_ddl})")
+        conn.execute(f"INSERT INTO stockout_marks_new ({', '.join(common)}) "
+                     f"SELECT {', '.join(common)} FROM stockout_marks")
+        conn.execute("DROP TABLE stockout_marks")
+        conn.execute("ALTER TABLE stockout_marks_new RENAME TO stockout_marks")
+        top = conn.execute("SELECT COALESCE(MAX(id), 0) FROM stockout_marks").fetchone()[0]
+        if top:
+            conn.execute("DELETE FROM sqlite_sequence WHERE name = 'stockout_marks'")
+            conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('stockout_marks', ?)", (top,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def _migrate_inventory_sku_detail(conn: sqlite3.Connection):
