@@ -896,6 +896,48 @@ class PlumbingTests(unittest.TestCase):
         so.delete_mark(5, conn=conn)
         self.assertGreater(so.add_mark("A1", US, "2031-07-01", "2031-07-02", "stock", conn=conn), 5)
 
+    def test_orders_fingerprint_is_reused_for_a_while(self):
+        import os
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "t.db")
+        c = sqlite3.connect(path)
+        self.addCleanup(c.close)
+        c.executescript("""
+            CREATE TABLE orders (id INTEGER PRIMARY KEY, order_date TEXT, asin TEXT, marketplace TEXT,
+                                 quantity INTEGER, item_price REAL, order_status TEXT);
+            CREATE TABLE inventory_snapshots (id INTEGER PRIMARY KEY, snapshot_date TEXT, asin TEXT,
+                                 location TEXT, units_available INTEGER, units_inbound INTEGER, units_reserved INTEGER);
+            CREATE TABLE change_log (id INTEGER PRIMARY KEY, log_date TEXT, asin TEXT, marketplace TEXT,
+                                 change_type TEXT, notes TEXT);
+            INSERT INTO orders (order_date, asin, marketplace, quantity, item_price, order_status)
+                VALUES ('2031-07-01', 'A1', 'amazon.com', 2, 40, 'Shipped');
+        """)
+        c.commit()
+        seen = []
+        empty = {"events": [], "suppressed": [], "now": [], "monthly": [], "meta": {}}
+        with mock.patch.object(so, "get_conn", lambda: sqlite3.connect(path)), \
+                mock.patch.object(so, "stockouts_cached", lambda fp: (seen.append(fp), empty)[1]), \
+                mock.patch.object(so.time, "monotonic") as clock:
+            so._FP_MEMO.clear()
+            self.addCleanup(so._FP_MEMO.clear)
+            clock.return_value = 1000.0
+            so.get_stockouts()
+            c.execute("INSERT INTO orders (order_date, asin, marketplace, quantity, item_price, order_status) "
+                      "VALUES ('2031-07-02', 'A1', 'amazon.com', 1, 20, 'Shipped')")
+            c.commit()
+            clock.return_value = 1000.0 + so.ORDERS_FP_TTL_SEC - 1
+            so.get_stockouts()                           # within the window: orders part reused
+            clock.return_value = 1000.0 + so.ORDERS_FP_TTL_SEC + 1
+            so.get_stockouts()                           # past it: the new order is seen
+            c.execute("INSERT INTO change_log (log_date, asin, marketplace, change_type, notes) "
+                      "VALUES ('2031-07-02', 'A1', 'amazon.com', 'other', 'x')")
+            c.commit()
+            so.get_stockouts()                           # notes are checked on every call
+        self.assertEqual(seen[0], seen[1])
+        self.assertNotEqual(seen[1][0], seen[2][0])
+        self.assertEqual(seen[2][0], seen[3][0])
+        self.assertNotEqual(seen[2], seen[3])
+
     def test_empty_inputs(self):
         res = so.detect(make_inputs({}, QUIET))
         self.assertEqual((res["events"], res["now"], res["monthly"]), ([], [], []))

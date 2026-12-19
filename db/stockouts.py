@@ -1675,7 +1675,26 @@ def _md5(rows) -> str:
     return h.hexdigest()
 
 
-def _stockouts_data_fp(conn=None) -> tuple:
+def _orders_fp(conn) -> tuple | None:
+    """Change token for the orders of the marketplaces detect() models: in-place edits
+    are caught by sums and checksums, not only by new row ids (a re-imported order whose
+    day moved, UTC -> local day, or whose marketplace was healed)."""
+    mk_all = tuple(SERVING) + tuple(MARKET_ALIASES) + UK_POOL_ALSO_SERVES
+    ph = ",".join("?" * len(mk_all))
+    try:
+        return tuple(conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid),0), COALESCE(SUM(quantity),0), "
+            "COALESCE(SUM(order_status='Cancelled'),0), ROUND(COALESCE(SUM(item_price),0),2), "
+            "ROUND(TOTAL(julianday(substr(order_date,1,10)) * quantity),2), "
+            "ROUND(TOTAL(julianday(substr(order_date,1,10))),2), "
+            "TOTAL(unicode(substr(marketplace,-1)) * quantity), "
+            "TOTAL(unicode(substr(UPPER(asin),-1)) * quantity) "
+            f"FROM orders WHERE marketplace IN ({ph})", mk_all).fetchone())
+    except sqlite3.Error:
+        return None
+
+
+def _stockouts_data_fp(conn=None, orders=None) -> tuple:
     """Change token for what detect() reads: the orders of the marketplaces it models,
     the FBA_US / FBA_CA / FBA_UK reports, notes, themes and names. In-place edits are
     caught by sums and hashes, not only by new row ids: a re-imported order whose day
@@ -1683,8 +1702,6 @@ def _stockouts_data_fp(conn=None) -> tuple:
     marketplace checksums. No date in it: detection depends on the data only."""
     own = conn is None
     conn = conn or get_conn()
-    mk_all = tuple(SERVING) + tuple(MARKET_ALIASES) + UK_POOL_ALSO_SERVES
-    ph = ",".join("?" * len(mk_all))
 
     def one(sql, params=()):
         try:
@@ -1699,13 +1716,7 @@ def _stockouts_data_fp(conn=None) -> tuple:
             return None
     try:
         return (
-            one("SELECT COUNT(*), COALESCE(MAX(rowid),0), COALESCE(SUM(quantity),0), "
-                "COALESCE(SUM(order_status='Cancelled'),0), ROUND(COALESCE(SUM(item_price),0),2), "
-                "ROUND(TOTAL(julianday(substr(order_date,1,10)) * quantity),2), "
-                "ROUND(TOTAL(julianday(substr(order_date,1,10))),2), "
-                "TOTAL(unicode(substr(marketplace,-1)) * quantity), "
-                "TOTAL(unicode(substr(UPPER(asin),-1)) * quantity) "
-                f"FROM orders WHERE marketplace IN ({ph})", mk_all),
+            orders if orders is not None else _orders_fp(conn),
             one("SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(SUM(units_available),0), "
                 "COALESCE(SUM(units_inbound),0), COALESCE(SUM(units_reserved),0), MAX(snapshot_date), "
                 "ROUND(TOTAL(julianday(snapshot_date) * units_available),2), "
@@ -1736,12 +1747,24 @@ def stockouts_cached(fp: tuple) -> dict:
     return detect(inputs)
 
 
+_FP_MEMO = {}
+ORDERS_FP_TTL_SEC = 30          # the orders part of the fingerprint scans the whole table
+
+
 def get_stockouts() -> dict:
     """The page's result: cached detection with the owner's marks applied. Marks are
-    applied after the cache, so adding or deleting one never re-runs detection."""
+    applied after the cache, so adding or deleting one never re-runs detection. The
+    orders part of the data fingerprint scans the whole orders table (a few hundred ms
+    on the server), so it is reused for ORDERS_FP_TTL_SEC: an orders import reaches the
+    stock-out marks within that; reports, notes and names are checked on every call."""
     conn = get_conn()
     try:
-        fp = _stockouts_data_fp(conn)
+        now = time.monotonic()
+        hit = _FP_MEMO.get("orders")
+        if hit is None or now - hit[0] > ORDERS_FP_TTL_SEC:
+            hit = (now, _orders_fp(conn))
+            _FP_MEMO["orders"] = hit
+        fp = _stockouts_data_fp(conn, orders=hit[1])
         marks = get_marks(conn)
     finally:
         conn.close()
