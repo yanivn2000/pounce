@@ -7,9 +7,12 @@ date of each occasion **per market** (Mother's Day is March in the UK, May in
 the US/EU, May 10 in Mexico…), and tells you — for each upcoming occasion —
 which products will run short and the latest date to reorder from the factory.
 
-Read-only; derives everything from products_catalog + inventory_snapshots +
-orders + sellerboard_cogs. No schema changes.
+Read-only; derives everything from products_catalog + orders + the stock the
+Cash forecast counts (cashflow_module.get_inventory_value_basis). No schema
+changes.
 """
+from __future__ import annotations
+
 import datetime as _dt
 from .database import get_conn
 
@@ -226,40 +229,115 @@ def get_upcoming_occasions(regions: list, horizon_days: int = 210,
 
 
 # ── Stock + sales for the runway ────────────────────────────────────────────────
-def _onhand_by_asin(conn) -> dict:
-    rows = conn.execute("""
-        SELECT UPPER(asin) AS asin,
-               SUM(COALESCE(units_available,0)+COALESCE(units_inbound,0)
-                 +COALESCE(units_reserved,0)) AS qty
-        FROM inventory_snapshots
-        WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM inventory_snapshots)
-        GROUP BY UPPER(asin)
-    """).fetchall()
-    return {r[0]: int(r[1] or 0) for r in rows}
+def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
+    """The reports' stock (basis = get_inventory_value_basis) brought up to
+    today, the way the Cash forecast takes sales off it:
 
+    • each marketplace whose FBA report is counted (US, CA, UK) draws stock
+      down from its report's day, that day included, to the day its orders are
+      imported to; the days after that, up to today, at its recent pace;
+    • other marketplaces and channels are not taken off — no counted location
+      holds their stock;
+    • what an ASIN sells beyond its reported units comes off its drafts (they
+      must have arrived), never below 0.
 
-def _daily_sales_by_asin(conn, lookback_days: int = 30) -> dict:
-    since = (_dt.date.today() - _dt.timedelta(days=lookback_days)).isoformat()
+    Pace = units ordered per day (any status but Cancelled), all channels: each
+    counted marketplace over the `lookback_days` full days before the day its
+    orders are imported to (so one late file only stales its own share), other
+    channels over the days before the latest of those (today if none).
+
+    Returns {onhand, drafts, daily} by ASIN, plus starts / imported_to /
+    est_days (days estimated, by marketplace) / left_out / no_orders (counted
+    marketplaces with no orders imported) for notes.
+    """
+    from .cashflow_module import sales_starts, orders_imported_to, _SOLD_SQL
+    own = conn is None
+    conn = conn or get_conn()
+    today = _dt.date.today()
     try:
-        rows = conn.execute("""
-            SELECT UPPER(asin) AS asin, SUM(quantity) AS units
-            FROM orders
-            WHERE substr(order_date,1,10) >= ?
-              AND COALESCE(order_status,'') NOT IN ('Cancelled','Pending')
-            GROUP BY UPPER(asin)
-        """, (since,)).fetchall()
-    except Exception:
-        return {}
-    return {r[0]: (float(r[1] or 0) / lookback_days) for r in rows}
+        starts, left_out = sales_starts(basis, today)
+        imported_to = orders_imported_to(conn, starts)
+        ends = {m: min(_dt.date.fromisoformat(d[:10]), today) for m, d in imported_to.items()}
+        # Each window ends before its last imported day (that day may be partial)
+        other_end = max(ends.values()) if ends else today
+        span = _dt.timedelta(days=lookback_days)
+        units_in: dict[str, dict[str, float]] = {}
+        for mkt, asin, day, u in conn.execute(
+                f"SELECT marketplace, UPPER(asin), substr(order_date,1,10), SUM(quantity) "
+                f"FROM orders WHERE substr(order_date,1,10) >= ? "
+                f"AND substr(order_date,1,10) < ? AND {_SOLD_SQL} GROUP BY 1, 2, 3",
+                ((min([other_end, *ends.values()]) - span).isoformat(),
+                 other_end.isoformat())).fetchall():
+            end = ends.get(mkt, other_end)
+            if (end - span).isoformat() <= day < end.isoformat():
+                by_mkt = units_in.setdefault(asin, {})
+                by_mkt[mkt] = by_mkt.get(mkt, 0) + (u or 0)
+        pace = {asin: {m: float(u) / lookback_days for m, u in by_mkt.items()}
+                for asin, by_mkt in units_in.items()}
+
+        out: dict[str, float] = {}
+        est_days: dict[str, int] = {}
+        for mkt, start in starts.items():
+            if mkt in ends and ends[mkt] >= start:
+                for asin, u in conn.execute(
+                        f"SELECT UPPER(asin), SUM(quantity) FROM orders WHERE marketplace = ? "
+                        f"AND substr(order_date,1,10) >= ? AND substr(order_date,1,10) <= ? "
+                        f"AND {_SOLD_SQL} GROUP BY 1",
+                        (mkt, start.isoformat(), ends[mkt].isoformat())).fetchall():
+                    out[asin] = out.get(asin, 0) + float(u or 0)
+            # Days not imported, up to today: after the last imported day, or
+            # from the report day itself when orders stop before it
+            last = ends.get(mkt)
+            gap = ((today - last).days if (last is not None and last >= start)
+                   else (today - start).days + 1)
+            if gap > 0:
+                est_days[mkt] = gap
+                for asin, by_mkt in pace.items():
+                    if by_mkt.get(mkt):
+                        out[asin] = out.get(asin, 0) + by_mkt[mkt] * gap
+    finally:
+        if own:
+            conn.close()
+
+    onhand, drafts = {}, {}
+    units, drafted = basis["units_by_asin"], basis["draft_units_by_asin"]
+    for asin in set(units) | set(drafted):
+        r, d, o = units.get(asin, 0), drafted.get(asin, 0), out.get(asin, 0)
+        onhand[asin] = int(round(max(0.0, r - o)))
+        drafts[asin] = int(round(max(0.0, r + d - o))) - onhand[asin]
+    return {
+        "onhand": onhand, "drafts": drafts,
+        "daily": {asin: sum(v.values()) for asin, v in pace.items()},
+        "starts": {m: d.isoformat() for m, d in starts.items()},
+        "imported_to": {m: d.isoformat() for m, d in ends.items()},
+        "est_days": est_days, "left_out": left_out,
+        "no_orders": sorted(m for m in starts if m not in ends),
+    }
 
 
-def build_occasion_runway(lead_days: int = 90, horizon_days: int = 210,
-                          sales_lookback: int = 30) -> list[dict]:
+def build_occasion_runway(lead_days: int = 130, horizon_days: int = 210,
+                          sales_lookback: int = 30, basis: dict | None = None,
+                          now: dict | None = None) -> list[dict]:
     """For each upcoming occasion, list themed products with stock/reorder status.
 
+    Stock is what the Cash forecast counts (basis = get_inventory_value_basis):
+    each location at its own latest report, manual locations at each ASIN's
+    latest entry, stale reports and Canada's Remote Fulfillment mirrors of US
+    stock left out — brought up to today by stock_now() (now). Pass basis and
+    now in to show their notes next to the runway.
+
+    Cover counts drafts too, but drafts have no arrival date: a product whose
+    on-hand stock runs out before the occasion while its drafts would cover it
+    is not 🔴 but 'short_unless_drafts' (🚚); 'drafts_needed_by' = the day its
+    on-hand stock runs out (today when there is none). A product with nothing
+    on hand and no drafts is 🔴 out now; with drafts it shows no cover, as its
+    recent pace reflects the stockout.
+
     Each occasion dict: occasion, label, date, days_away, regions, order_by,
-    order_status (overdue|soon|ok), items: [ {asin, name, onhand, daily, cover_days,
-    stockout_date, short_for_occasion} ] sorted by risk.
+    order_status (overdue|soon|ok), n_short, n_unless_drafts, items: [ {asin,
+    name, onhand (now), drafts, stock (onhand + drafts), daily, cover_days,
+    stockout_date, short_for_occasion, short_unless_drafts, drafts_needed_by} ]
+    sorted by risk.
     """
     conn = get_conn()
     today = _dt.date.today()
@@ -276,9 +354,17 @@ def build_occasion_runway(lead_days: int = 90, horizon_days: int = 210,
     products = conn.execute(
         "SELECT UPPER(asin), name FROM products_catalog WHERE asin IS NOT NULL AND asin!=''"
     ).fetchall()
-    onhand = _onhand_by_asin(conn)
-    daily  = _daily_sales_by_asin(conn, sales_lookback)
-    conn.close()
+    try:
+        if basis is None:
+            from .cashflow_module import get_inventory_value_basis
+            basis = get_inventory_value_basis(conn)
+        if not basis.get("snapshot_date"):
+            return []                       # no FBA / AWD / 3PL report to date stock by
+        if now is None:
+            now = stock_now(basis, sales_lookback, conn)
+    finally:
+        conn.close()
+    onhand, drafts, daily = now["onhand"], now["drafts"], now["daily"]
 
     # Pre-tag products
     tagged = []   # (asin, name, occasion_keys)
@@ -303,23 +389,40 @@ def build_occasion_runway(lead_days: int = 90, horizon_days: int = 210,
             if occ["occasion"] not in keys:
                 continue
             oh = onhand.get(asin, 0)
+            dr = drafts.get(asin, 0)
+            stock = oh + dr
             ds = daily.get(asin, 0.0)
             # only surface products that are live (have stock or velocity)
-            if oh == 0 and ds == 0:
+            if stock == 0 and ds == 0:
                 continue
-            cover = (oh / ds) if ds > 0 else None
+            # Nothing on hand: out now, or — with drafts coming — no cover to
+            # project, since its recent pace reflects the stockout itself
+            if oh == 0:
+                cover = 0.0 if dr == 0 else None
+            else:
+                cover = (stock / ds) if ds > 0 else None
             stockout = (today + _dt.timedelta(days=int(cover))) if cover is not None else None
-            short = bool(stockout and stockout < occ["date"])
+            short = (oh == 0 and dr == 0) or bool(stockout and stockout < occ["date"])
+            # The day the stock on hand runs out; the drafts must land by then
+            oh_out = (today if oh == 0 else
+                      today + _dt.timedelta(days=int(oh / ds)) if ds > 0 else None)
+            needed = bool(dr > 0 and oh_out and (oh == 0 or oh_out < occ["date"]))
+            unless = needed and not short
             items.append({
-                "asin": asin, "name": name, "onhand": oh,
+                "asin": asin, "name": name, "onhand": oh, "drafts": dr, "stock": stock,
                 "daily": round(ds, 2),
                 "cover_days": int(cover) if cover is not None else None,
                 "stockout_date": stockout.isoformat() if stockout else None,
                 "short_for_occasion": short,
+                "short_unless_drafts": unless,
+                "drafts_needed_by": oh_out.isoformat() if needed else None,
             })
-        # risk sort: short first, then lowest cover, then highest velocity
+        # risk sort: short first, then short unless drafts (soonest needed
+        # first), then lowest cover, then highest velocity
         items.sort(key=lambda it: (
             not it["short_for_occasion"],
+            not it["short_unless_drafts"],
+            (it["drafts_needed_by"] or "") if it["short_unless_drafts"] else "",
             it["cover_days"] if it["cover_days"] is not None else 10**9,
             -it["daily"],
         ))
@@ -330,6 +433,7 @@ def build_occasion_runway(lead_days: int = 90, horizon_days: int = 210,
             "days_to_order": days_to_order,
             "order_status": order_status,
             "n_short": sum(1 for it in items if it["short_for_occasion"]),
+            "n_unless_drafts": sum(1 for it in items if it["short_unless_drafts"]),
             "items": items,
         })
     return out

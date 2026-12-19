@@ -640,13 +640,13 @@ _page_header(_nav_section, _nav_title, _nav_subtitle)
 # TAB — OCCASIONS (Occasion Runway)
 # ══════════════════════════════════════════════════════════════════════════════
 if _page == "occasions":
-    from db.occasions import build_occasion_runway, _REGION_FLAG
+    from db.occasions import build_occasion_runway, stock_now, _REGION_FLAG
 
     _oc1, _oc2, _oc3 = st.columns(3)
     with _oc1:
         _oc_lead = st.number_input(
             "Factory + freight lead time (days)", min_value=20, max_value=180,
-            value=90, step=5, key="oc_lead",
+            value=130, step=5, key="oc_lead",
             help="Production + ocean freight + check-in. Sets the 'order by' date.",
         )
     with _oc2:
@@ -662,13 +662,177 @@ if _page == "occasions":
             key="oc_lookback", help="Days of recent orders used to estimate sell-through.",
         )
 
-    _runway = build_occasion_runway(int(_oc_lead), int(_oc_horizon), int(_oc_lookback))
+    # Stock = what the Cash forecast counts (each location's latest report, not
+    # the single latest upload date), so the two screens agree. A failure shows.
+    from db.cashflow_module import get_inventory_value_basis
+    from db.inventory import LOCATIONS as _OC_LOCS
+    _oc_conn = get_conn()
+    try:
+        _oc_basis = get_inventory_value_basis(_oc_conn)
+    except Exception as _oc_err:
+        _oc_basis = None
+        st.error(f"📦 Stock could not be read, so the runway can't be computed: {_oc_err}")
+    finally:
+        _oc_conn.close()
 
-    if not _runway:
+    def _oc_d(iso):
+        return date.fromisoformat(iso).strftime("%-d %b %Y")
+
+    def _oc_lbl(loc):
+        return _OC_LOCS.get(loc, {}).get("label", loc)
+
+    # No FBA / AWD / 3PL report at all: nothing to anchor stock to — say so
+    # instead of showing every product as running out today.
+    _oc_ready = bool(_oc_basis and _oc_basis.get("snapshot_date"))
+    if _oc_basis and not _oc_ready:
+        st.info("📦 The runway needs at least one FBA, AWD or 3PL inventory report to date the "
+                "stock by (manual WH China / Production entries alone are not used). Upload one "
+                f"in {_nav_where('stock-upload')}.")
+    # The reports' stock brought up to today: sales since each report come off
+    _oc_now = stock_now(_oc_basis, int(_oc_lookback)) if _oc_ready else None
+    _runway = (build_occasion_runway(int(_oc_lead), int(_oc_horizon), int(_oc_lookback),
+                                     basis=_oc_basis, now=_oc_now) if _oc_ready else [])
+    _oc_has_drafts = bool(_oc_now and any(_oc_now["drafts"].values()))
+    _OC_MKT = {"amazon.com": "US", "amazon.ca": "Canada", "amazon.co.uk": "UK"}
+
+    def _oc_mkts(by_mkt, of=None):
+        """'17 Dec 2026' when every marketplace (of `of`, default all) shares
+        the day, else 'US 17 Dec 2026, …' naming any with none."""
+        of = sorted(of if of is not None else by_mkt)
+        if set(by_mkt) == set(of) and len(set(by_mkt.values())) == 1:
+            return _oc_d(next(iter(by_mkt.values())))
+        return ", ".join([f"{_OC_MKT.get(m, m)} {_oc_d(by_mkt[m])}" for m in of if m in by_mkt]
+                         + [f"none for {_OC_MKT.get(m, m)}" for m in of if m not in by_mkt])
+
+    def _oc_and(xs):
+        xs = list(xs)
+        return xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " and " + xs[-1]
+
+    if _oc_ready:
+        _oc_manual = ("WH_CN", "PRODUCTION")
+        _oc_by_day = {}
+        for _l, _d in sorted(_oc_basis["location_dates"].items()):
+            if _l not in _oc_manual:
+                _oc_by_day.setdefault(_d, []).append(_oc_lbl(_l))
+        _oc_dates = "; ".join(f"{', '.join(v)} of {_oc_d(k)}"
+                              for k, v in sorted(_oc_by_day.items(), reverse=True))
+        _oc_man = [_oc_lbl(_l) for _l in _oc_basis["location_dates"] if _l in _oc_manual]
+        st.caption(
+            "**On hand** = the inventory reports the Cash forecast counts "
+            f"({_oc_dates}" + (f"; manual entries: {', '.join(_oc_man)}" if _oc_man else "")
+            + ")"
+            + (f", less what was ordered from each report's day on "
+               f"({_oc_mkts(_oc_now['starts'])}"
+               + (f"; orders imported to "
+                  f"{_oc_mkts(_oc_now['imported_to'], _oc_now['starts'])}"
+                  if _oc_now["imported_to"] else "; no orders imported")
+               + ("; the days after that are estimated at the recent pace"
+                  if _oc_now["est_days"] and _oc_now["imported_to"] else "")
+               + ")" if _oc_now["starts"] else "")
+            + ". "
+            + ("Sales on " + ", ".join(_OC_MKT.get(_m, _m) for _m in _oc_now["left_out"])
+               + " are not taken off: the FBA report they sell from is not counted. "
+               if _oc_now["left_out"] else "")
+            + ("**Drafts** = draft shipments; they count toward cover, but have no arrival "
+               "date — 🚚 marks products whose stock on hand runs out before the occasion "
+               "unless the drafts land by 'Drafts needed by'. " if _oc_has_drafts else "")
+            + (f"Canada rows that repeat US stock (Remote Fulfillment, "
+               f"{_oc_basis['narf']['units']:,} units) are counted once. "
+               if _oc_basis["narf"]["units"] else "")
+            + " ".join(
+                f"{_oc_lbl(_pa['location'])} is read at its {_oc_d(_pa['date'])} report (not the "
+                f"newer {_oc_d(_pa['newer'])} one), in step with {_oc_lbl(_pa['with'])}."
+                for _pa in _oc_basis.get("pairs_aligned", []))
+        )
+        for _st in _oc_basis["stale"]:
+            if _st["location"] == "WH_CN":
+                _how = (f"Upload a fresh China warehouse CSV in {_nav_where('stock-upload')}, "
+                        "listing every ASIN still shown there (0 for any no longer in the "
+                        "warehouse).")
+            elif _st["location"] == "PRODUCTION":
+                _how = f"Update it in {_nav_where('production-stock')}."
+            else:
+                _how = (f"Upload a fresh report — best on the same day as the others — in "
+                        f"{_nav_where('stock-upload')}.")
+            _one = _st.get("products", 0) == 1
+            st.warning(
+                f"🕰️ Not counted: **{_oc_lbl(_st['location'])}** — "
+                + ((f"its entry from {_oc_d(_st['date'])}" if _one else
+                    f"entries for {_st.get('products', 0):,} products from "
+                    f"{_oc_d(_st['date'])} or earlier") if _st.get("manual")
+                   else f"its last report is from {_oc_d(_st['date'])}")
+                + f" ({_st['units']:,} units), more than a week before the "
+                + ("" if _st.get("manual") else "other ")
+                + f"inventory reports ({_oc_d(_oc_basis['snapshot_date'])}). Stock that moved "
+                f"or sold since would be counted twice, so "
+                + ("they are" if _st.get("manual") and not _one else "it is")
+                + f" left out. {_how}"
+            )
+        _oc_age = (date.today() - date.fromisoformat(_oc_basis["snapshot_date"])).days
+        if _oc_age > 14:
+            st.info(
+                f"📦 The inventory reports are from {_oc_d(_oc_basis['snapshot_date'])}, "
+                f"{_oc_age} days ago. Sales since then are taken off, but goods shipped or "
+                "received since then are not added (draft shipments aside). Upload fresh "
+                f"reports in {_nav_where('stock-upload')}."
+            )
+        # Orders more than two days behind: the days since are estimated, and
+        # that marketplace's share of Sales/day is measured before them
+        _oc_lag = sorted(
+            (_m, _oc_now["imported_to"][_m]) for _m in _oc_now["starts"]
+            if _m in _oc_now["imported_to"]
+            and (date.today() - date.fromisoformat(_oc_now["imported_to"][_m])).days > 2)
+        if _oc_lag or _oc_now["no_orders"]:
+            st.warning(
+                "📥 " + "; ".join(filter(None, [
+                    ("Orders are imported only to " + _oc_and(
+                        f"{_oc_d(_d)} for {_OC_MKT.get(_m, _m)}" for _m, _d in _oc_lag)
+                     + f": the days since are estimated at the pace of the {int(_oc_lookback)} "
+                       "days before") if _oc_lag else "",
+                    ("No orders are imported for "
+                     + _oc_and(_OC_MKT.get(_m, _m) for _m in _oc_now["no_orders"])
+                     + ", so none of " + ("its" if len(_oc_now["no_orders"]) == 1 else "their")
+                     + " sales are taken off or counted in Sales/day")
+                    if _oc_now["no_orders"] else "",
+                ]))
+                + f". Import fresh orders in {_nav_where('units-sold')} → Import."
+            )
+        for _pg in _oc_basis.get("pair_gaps", []):
+            st.warning(
+                f"📅 {_oc_lbl(_pg['to'])} ({_oc_d(_pg['to_date'])}) and "
+                f"{_oc_lbl(_pg['from'])} ({_oc_d(_pg['from_date'])}) are read from reports "
+                f"more than two days apart: stock that moved from {_oc_lbl(_pg['from'])} to "
+                f"{_oc_lbl(_pg['to'])} in between is counted twice or not at all. Upload "
+                f"both on the same day."
+            )
+        for _dr in _oc_basis["drafts"]:
+            if _dr["status"] == "partial":
+                st.warning(
+                    f"🚚 Draft shipment **{_dr['name']}** counts in full, but "
+                    f"{_dr['matched_pct']:.0f}% of its units already show as new inbound in the "
+                    f"reports — if that part was sent, edit the draft down to what is still to "
+                    f"come in {_nav_where('shipments')}.")
+            elif _dr["status"] == "unclear":
+                st.warning(
+                    f"🚚 Draft shipment **{_dr['name']}** counts in full, but the "
+                    f"{_oc_lbl(_dr['seen'][0])} report of {_oc_d(_dr['seen'][1])} lists inbound "
+                    f"of these products covering {min(_dr['matched_pct'], 100):.0f}% of it; that "
+                    f"can be an earlier shipment — if this one was sent, mark it shipped in "
+                    f"{_nav_where('shipments')}.")
+            elif _dr["status"] == "arrived":
+                st.warning(
+                    f"🚚 Draft shipment **{_dr['name']}** already showed as inbound in the "
+                    f"{_oc_lbl(_dr['seen'][0])} report of {_oc_d(_dr['seen'][1])}, so the reports "
+                    f"hold it and it is not counted again. Mark it shipped in "
+                    f"{_nav_where('shipments')}.")
+
+    if not _oc_ready:
+        pass
+    elif not _runway:
         st.info("No upcoming occasions in the look-ahead window, or no product data yet.")
     else:
         _OS = {
-            "overdue": ("🔴 ORDER NOW", "#cf222e"),
+            "overdue": ("🔴 Order-by date passed", "#cf222e"),
             "soon":    ("🟠 Order soon", "#9a6700"),
             "ok":      ("🟢 On track", "#1a7f37"),
         }
@@ -686,8 +850,11 @@ if _page == "occasions":
                     f"&nbsp;—&nbsp; {o['date']} ({o['days_away']}d away)<br>"
                     f"<span style='font-size:0.85rem;color:#444;'>Order by <b>{o['order_by']}</b> "
                     f"({o['days_to_order']}d) &nbsp;·&nbsp; "
-                    f"<span style='color:#cf222e;'>{o['n_short']} product(s) will run short</span> "
-                    f"of {len(o['items'])} tied to this occasion</span></div>",
+                    f"Of {len(o['items'])} products tied to this occasion: "
+                    f"<span style='color:#cf222e;'>{o['n_short']} will run short</span>"
+                    + (f", {o['n_unless_drafts']} more unless drafts land in time"
+                       if o["n_unless_drafts"] else "")
+                    + "</span></div>",
                     unsafe_allow_html=True,
                 )
             st.divider()
@@ -705,26 +872,44 @@ if _page == "occasions":
                 _rows = []
                 for it in o["items"]:
                     _rows.append({
-                        "":          "🔴" if it["short_for_occasion"] else "",
+                        "":          ("🔴" if it["short_for_occasion"] else
+                                      "🚚" if it["short_unless_drafts"] else ""),
                         "Product":   it["name"][:42] if it["name"] else it["asin"],
                         "ASIN":      it["asin"],
                         "On hand":   it["onhand"],
+                        **({"Drafts": it["drafts"]} if _oc_has_drafts else {}),
                         "Sales/day": it["daily"],
                         "Days cover": it["cover_days"],
                         "Runs out":  it["stockout_date"] or "—",
+                        **({"Drafts needed by": it["drafts_needed_by"] or "—"}
+                           if _oc_has_drafts else {}),
                     })
                 st.dataframe(
                     pd.DataFrame(_rows), use_container_width=True, hide_index=True,
                     column_config={
                         "":           st.column_config.TextColumn(width=36),
                         "On hand":    st.column_config.NumberColumn(format="%d"),
+                        "Drafts":     st.column_config.NumberColumn(format="%d"),
                         "Sales/day":  st.column_config.NumberColumn(format="%.2f"),
                         "Days cover": st.column_config.NumberColumn(format="%d"),
                     },
                 )
                 st.caption(
-                    f"🔴 = projected to sell out before {o['date']} at current pace. "
-                    f"Reorder by **{o['order_by']}** (lead {int(_oc_lead)}d) to land in time."
+                    f"🔴 = out now, or projected to sell out before {o['date']} at current pace"
+                    + (" (drafts included)" if _oc_has_drafts else "")
+                    + (f"; 🚚 = sells out before {o['date']} unless the draft shipments land by "
+                       f"'Drafts needed by'" if o["n_unless_drafts"] else "")
+                    + (". Products with nothing on hand show no cover: their recent Sales/day "
+                       "reflects the stockout"
+                       if any(it["onhand"] == 0 and it["drafts"] for it in o["items"]) else "")
+                    + (f". The order-by date was **{o['order_by']}** (lead {int(_oc_lead)}d): a "
+                       f"reorder placed now lands around "
+                       f"{(date.today() + timedelta(days=int(_oc_lead))).isoformat()}, after the "
+                       f"occasion — only "
+                       + ("stock on hand, drafts or faster freight" if _oc_has_drafts
+                          else "stock on hand or faster freight") + " can cover it."
+                       if o["order_status"] == "overdue" else
+                       f". Reorder by **{o['order_by']}** (lead {int(_oc_lead)}d) to land in time.")
                 )
 
 # ══════════════════════════════════════════════════════════════════════════════

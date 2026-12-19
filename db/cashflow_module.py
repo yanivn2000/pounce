@@ -711,6 +711,39 @@ _DRAFT_PARTIAL = 0.1
 _SOLD_SQL = ("COALESCE(order_status, '') <> 'Cancelled' AND COALESCE(asin, '') <> ''")
 
 
+def sales_starts(basis: dict, today) -> tuple[dict, list]:
+    """Marketplaces drawing counted stock down, each from its FBA report's date
+    (that day included, never after today), and the ones left out because the
+    FBA report they sell from is not counted."""
+    from datetime import date
+    loc_dates = basis["location_dates"]
+    starts = {mkt: min(date.fromisoformat(loc_dates[loc]), today)
+              for mkt, loc in _MARKET_FBA.items() if loc in loc_dates}
+    left_out = sorted(mkt for mkt, loc in _MARKET_FBA.items() if loc not in loc_dates)
+    return starts, left_out
+
+
+def orders_imported_to(conn, mkts) -> dict[str, str]:
+    """How far each marketplace's orders are imported: its latest order day, or
+    the day of its last fresh import if later (db/importer.py records it).
+    That day is partial. Marketplaces with neither are left out."""
+    import json
+    try:
+        _cov = conn.execute(
+            "SELECT value FROM app_settings WHERE key='orders_import_coverage'").fetchone()
+        recorded = json.loads(_cov[0]) if _cov else {}
+    except Exception:
+        recorded = {}
+    imported_to: dict[str, str] = {}
+    for mkt in mkts:
+        last = conn.execute("SELECT MAX(order_date) FROM orders WHERE marketplace = ?",
+                            [mkt]).fetchone()[0]
+        stamp = str(recorded.get(mkt) or "")[:10]
+        if last or stamp:
+            imported_to[mkt] = max(last or "", stamp)
+    return imported_to
+
+
 def _narf_mirrors(ca_rows: dict, us_rows: dict) -> set:
     """ASINs whose FBA_CA row repeats the FBA_US row of the same day (Remote
     Fulfillment / NARF).
@@ -1213,27 +1246,11 @@ def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
         return _base_month(_gross, y, m, through, amazon_growth) * cogs_pct
 
     # Marketplaces drawing counted stock down, each from its FBA report's date.
-    loc_dates = basis["location_dates"]
-    starts = {mkt: min(date.fromisoformat(loc_dates[loc]), today)
-              for mkt, loc in _MARKET_FBA.items() if loc in loc_dates}
-    left_out = sorted(mkt for mkt, loc in _MARKET_FBA.items() if loc not in loc_dates)
+    starts, left_out = sales_starts(basis, today)
 
-    # How far each is imported: its latest order day, or the day of its last
-    # fresh import if later (db/importer.py records it). That day is partial:
-    # actual sales run to the day before, the estimate from that day on.
-    try:
-        _cov = conn.execute(
-            "SELECT value FROM app_settings WHERE key='orders_import_coverage'").fetchone()
-        recorded = json.loads(_cov[0]) if _cov else {}
-    except Exception:
-        recorded = {}
-    imported_to: dict[str, str] = {}
-    for mkt in starts:
-        last = conn.execute("SELECT MAX(order_date) FROM orders WHERE marketplace = ?",
-                            [mkt]).fetchone()[0]
-        stamp = str(recorded.get(mkt) or "")[:10]
-        if last or stamp:
-            imported_to[mkt] = max(last or "", stamp)
+    # How far each is imported. That day is partial: actual sales run to the
+    # day before, the estimate from that day on.
+    imported_to = orders_imported_to(conn, starts)
     act_end = {mkt: max(s, min(date.fromisoformat(imported_to[mkt]), today))
                if mkt in imported_to else s for mkt, s in starts.items()}
 
