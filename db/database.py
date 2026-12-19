@@ -1586,6 +1586,15 @@ def get_report_freshness() -> list[dict]:
         reports.append({"group": "Inventory", "label": label,
                         "last_date": d[:10] if d else None, "cadence_days": cadence})
 
+    # ── Orders (All Orders report: units sold, returns, large orders, themes…) ──
+    try:
+        for mp in ("amazon.com", "amazon.ca", "amazon.co.uk"):
+            d = _q("SELECT MAX(order_date) FROM orders WHERE marketplace=?", (mp,))
+            reports.append({"group": "Orders", "label": f"All Orders — {mp}",
+                            "last_date": d[:10] if d else None, "cadence_days": 7})
+    except Exception:
+        pass
+
     # ── Amazon Transactions ───────────────────────────────────────────────
     mp_rows = conn.execute(
         "SELECT DISTINCT marketplace FROM amazon_transactions "

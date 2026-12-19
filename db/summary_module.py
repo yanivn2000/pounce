@@ -387,7 +387,7 @@ def _product_movers(conn, cur_s, cur_e, base_s, base_e, fx,
 
 # ── Theme movers (curated gift-niche themes, month vs previous month) ──────────
 # NOTE: theme performance is sourced from the orders table via db.themes and is
-# always across ALL marketplaces (like the Themes tab), independent of the
+# always across ALL marketplaces (like Sales › Themes), independent of the
 # summary's marketplace scope.
 
 def _month_window(year, mnum):

@@ -122,7 +122,7 @@ os.makedirs(SESSION_DIR, exist_ok=True)
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="Pounce — Amazon Ads Analyzer",
+    page_title="Pounce",
     page_icon="🐾",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -216,8 +216,9 @@ hr {{ margin: 6px 0 !important; border-color: #e6e8ea !important; }}
     min-height: unset !important; line-height: 1.3 !important; font-size: 0.8rem !important;
 }}
 
-/* ── Top nav (Streamlit header) — hide deploy button clutter ────── */
-[data-testid="stToolbar"] {{ display: none !important; }}
+/* ── Header: keep the page menu (st.navigation lives in stToolbar), hide clutter ── */
+[data-testid="stAppDeployButton"], [data-testid="stToolbarActions"],
+[data-testid="stMainMenu"] {{ display: none !important; }}
 [data-testid="stDecoration"] {{ display: none !important; }}
 
 /* ── Custom component classes ───────────────────────────────────── */
@@ -265,6 +266,146 @@ authenticator = stauth.Authenticate(
     cookie_key         = _secrets["cookie_key"],
     cookie_expiry_days = int(_secrets["cookie_expiry_days"]),
 )
+
+# ── Force-logout ──────────────────────────────────────────────────────────────
+# An admin can flag a user (Admin › Session Management); the flag is single-use.
+# The first run of that user's that sees it logs THAT session out for real
+# (location="unrendered" clears session_state and asks this browser to drop the
+# login cookie — the old default only drew a Logout button) and builds the menu
+# hidden below. Known limits: other tabs/devices of the same user stay signed in,
+# and a flag left for a user who was offline ends their next login once.
+_nav_forced_out = bool(
+    st.session_state.get("authentication_status") and st.session_state.get("username")
+    and check_and_clear_force_logout(st.session_state["username"]))
+if _nav_forced_out:
+    authenticator.logout(location="unrendered")
+
+# ── Navigation ────────────────────────────────────────────────────────────────
+# One table drives the top bar AND the page dispatch below (`if _page == ...`).
+# Every page shares a no-op callable: page bodies render in this main script, so
+# widget ids and session state are the same on every page. The page id is also
+# its URL path (/returns, /cash-forecast …) — renaming one breaks bookmarks.
+# The menu is built BEFORE the login gate (hidden while logged out) so a deep
+# link or a browser refresh lands back on the same page after sign-in.
+import html as _html
+
+# (section, page id = url path, title, material icon, subtitle)
+_NAV_PAGES = [
+    ("Sales", "units-sold", "Units sold", "bar_chart",
+     "Units sold per ASIN by day or week, compared with the previous period or last year."),
+    ("Sales", "monthly-review", "Monthly review", "summarize",
+     "This month vs last month vs the same month last year: big-change flags, "
+     "product movers and an AI executive summary."),
+    ("Sales", "themes", "Themes", "category",
+     "Which gift niche drives sales and profit, and where to expand next."),
+    ("Sales", "bundles", "Bundles", "redeem",
+     "Units and revenue from Amazon Bundle Performance reports."),
+    ("Sales", "geography", "Geography", "public",
+     "Where you're strong, and where there's room to grow."),
+    ("Sales", "returns", "Returns", "assignment_return",
+     "Return rate per product by order date, why units came back, and breakage."),
+    ("Sales", "large-orders", "Large orders", "shopping_cart",
+     "Large single-SKU orders (qty ≥ threshold) and their return / refund / reimbursement "
+     "status. Location is city / state / postcode only — no buyer names."),
+    ("Inventory", "stock", "Stock overview", "warehouse",
+     "Sellable stock per ASIN at FBA, AWD, 3PL UK and the China warehouse, plus cartons "
+     "ready to ship and draft (not yet sent) shipments."),
+    ("Inventory", "aged-stock", "Aged stock", "hourglass_bottom",
+     "Units already charged the 365+ day long-term storage fee, and units approaching it."),
+    ("Inventory", "stock-upload", "Upload stock reports", "upload_file",
+     "Import a stock snapshot from each warehouse (FBA, AWD, 3PL UK, China) and map 3PL SKUs to ASINs."),
+    ("Supply", "occasions", "Occasion planner", "event_upcoming",
+     "Gift mugs are occasion-driven. For each upcoming occasion (per market): which products "
+     "will run short, and the latest date to reorder from the factory so stock lands in time."),
+    ("Supply", "productions", "Production orders", "factory",
+     "Plan and track production runs by SKU."),
+    ("Supply", "production-stock", "Production stock (manual)", "edit_note",
+     "Factory units not yet in any shipment, entered by hand as of a date. Feeds the Cash forecast "
+     "stock value; Stock overview and Ready to ship are built from Production orders instead."),
+    ("Supply", "ready-to-ship", "Ready to ship", "inventory_2",
+     "Cartons from all productions that are not yet in any shipment (draft or shipped)."),
+    ("Supply", "shipments", "Shipments", "local_shipping",
+     "Create shipments and allocate cartons from available stock."),
+    ("Finance", "cash-forecast", "Cash forecast", "account_balance_wallet",
+     "Month-by-month cash flow, Amazon deposits, bank balances and planned income and expenses."),
+    ("Finance", "amazon-pnl", "Amazon P&L", "receipt_long",
+     "Profit and loss from Amazon settlement transactions: sales, refunds, fees, "
+     "promotions and net received."),
+    ("Finance", "fba-fees", "FBA fees", "request_quote",
+     "Amazon's FBA fee per ASIN, a pick & pack overcharge check, and an FBA capacity planner."),
+    ("Finance", "storage-fees", "Storage fee audit", "fact_check",
+     "Amazon's monthly storage fees against the fee re-derived from our own product "
+     "dimensions. SKUs Amazon measures larger than we know them to be are disputable overcharges."),
+    ("Finance", "fx-rates", "Exchange rates", "currency_exchange",
+     "One set of rates for every screen: the ECB monthly average for the month an amount "
+     "belongs to, plus fallback rates for currencies the ECB doesn't quote."),
+    ("Catalog", "products", "Products", "sell",
+     "Assembled products with components, dimensions and full landed-cost breakdown."),
+    ("Catalog", "components", "Components", "extension",
+     "Raw items and components used to assemble products."),
+    ("Catalog", "suppliers", "Suppliers", "handshake",
+     "Supplier and manufacturer contacts."),
+    ("Ads", "ads", "PPC placements", "campaign",
+     "Sponsored Products and Brands placement bids: recommendations, logged changes "
+     "and their results, alerts."),
+    # Not in the top bar — linked from the sidebar.
+    ("System", "data-health", "Data health", "monitor_heart",
+     "How recent each report's data is, against its recommended cadence. "
+     "Yellow = overdue, red = critical (more than twice the cadence)."),
+    ("System", "admin", "Admin", "admin_panel_settings",
+     "Maintenance tools. Use with care."),
+]
+_NAV_DEFAULT = "units-sold"           # lands at "/"
+_NAV_HIDDEN = {"data-health", "admin"}
+_NAV_ADMIN_ONLY = {"admin"}
+
+
+def _nav_noop():
+    pass
+
+
+_nav_authed = bool(st.session_state.get("authentication_status"))
+_nav_is_admin = (_secrets["credentials"]["usernames"]
+                 .get(st.session_state.get("username") or "", {}).get("role") == "admin")
+_NAV_BY_ID, _NAV_ROUTE, _nav_sections = {}, {}, {}
+for _nv_sec, _nv_pid, _nv_title, _nv_icon, _nv_sub in _NAV_PAGES:
+    # Logged out: register every page (hidden) so a deep link survives the login.
+    # Logged in: admin-only pages exist for admins only (unknown URL → default page).
+    if _nav_authed and _nv_pid in _NAV_ADMIN_ONLY and not _nav_is_admin:
+        continue
+    _nv_page = st.Page(_nav_noop, title=_nv_title, icon=f":material/{_nv_icon}:", url_path=_nv_pid,
+                       default=(_nv_pid == _NAV_DEFAULT),
+                       visibility="hidden" if _nv_pid in _NAV_HIDDEN else "visible")
+    _nav_sections.setdefault(_nv_sec, []).append(_nv_page)
+    _NAV_BY_ID[_nv_pid] = _nv_page
+    _NAV_ROUTE[_nv_page] = (_nv_sec, _nv_pid, _nv_title, _nv_sub)   # keyed by the page object (default page's url_path is "")
+_nav_page = st.navigation(_nav_sections, position="top" if _nav_authed else "hidden",
+                          expanded=True)   # phones: the menu moves to the sidebar — list every page
+if _nav_forced_out:
+    st.warning("⚠️ Your session was ended by an administrator. Please log in again.")
+    st.stop()
+
+
+def _nav_where(pid: str) -> str:
+    """'Section › Page' for in-app pointers ("upload it in …")."""
+    _s, _, _t, _ = _NAV_ROUTE[_NAV_BY_ID[pid]] if pid in _NAV_BY_ID else ("", "", pid, "")
+    return f"{_s} › {_t}" if _s else _t
+
+
+def _page_header(section: str, title: str, subtitle: str = "") -> None:
+    st.markdown(
+        f"<div style='margin:0 0 14px;'>"
+        f"<div style='font-size:0.72rem;font-weight:600;letter-spacing:0.08em;"
+        f"text-transform:uppercase;color:{T['text_secondary']};margin:0 0 2px;'>{_html.escape(section)}</div>"
+        f"<div role='heading' aria-level='1' style='font-family:IBM Plex Mono,monospace;"
+        f"font-size:1.35rem;font-weight:700;letter-spacing:-0.03em;line-height:1.2;"
+        f"color:{T['text']};'>{_html.escape(title)}</div>"
+        + (f"<div style='font-size:0.88rem;color:{T['text_secondary']};margin-top:4px;'>"
+           f"{_html.escape(subtitle)}</div>" if subtitle else "")
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+
 
 # Show custom login page when not yet authenticated
 if not st.session_state.get("authentication_status"):
@@ -369,12 +510,6 @@ if not st.session_state.get("authentication_status"):
 authentication_status = st.session_state.get("authentication_status")
 current_username      = st.session_state.get("username", "")
 
-# Force-logout check — admin can end any user's session from the Admin tab
-if current_username and check_and_clear_force_logout(current_username):
-    authenticator.logout()
-    st.warning("⚠️ Your session was ended by an administrator. Please log in again.")
-    st.stop()
-
 # Determine role from secrets
 _current_role = st.secrets["auth"]["credentials"]["usernames"].get(
     current_username, {}
@@ -417,6 +552,11 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
     authenticator.logout("Sign out", location="sidebar")
+    st.page_link(_NAV_BY_ID["data-health"], label="Data health",
+                 icon=":material/monitor_heart:")
+    if "admin" in _NAV_BY_ID and _current_role == "admin":
+        st.page_link(_NAV_BY_ID["admin"], label="Admin",
+                     icon=":material/admin_panel_settings:")
     st.divider()
 
     _env_api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
@@ -488,42 +628,19 @@ def mp_quick_selector(all_mps, key, label="Marketplaces", show_label=False):
     return sel or list(all_mps)
 
 
-# ── Tabs ──────────────────────────────────────────────────────────────────────
-# ── Navigation (lazy: only the active section renders each rerun) ─────────────
-_NAV_LABELS = [
-    "📣 Ads", "📈 Sales Dashboard", "📦 Inventory", "📦 Products",
-    "🛒 Amazon Transactions", "📋 Monthly Summary", "💰 Cash Forecast",
-    "🎁 Occasions", "🔔 Data Health",
-]
-if _current_role == "admin":
-    _NAV_LABELS.append("⚙️ Admin")
-tab_admin = "⚙️ Admin" if _current_role == "admin" else None
+# ── Page dispatch (the menu itself is built above, before the login gate) ─────
+_nav_page.run()   # no-op callable — each page body renders below, in this script
+_nav_section, _page, _nav_title, _nav_subtitle = _NAV_ROUTE[_nav_page]
+tab_admin = "admin" if _current_role == "admin" else None
+st.set_page_config(page_title=f"{_nav_title} · Pounce")
+_page_header(_nav_section, _nav_title, _nav_subtitle)
 
-if st.session_state.get("_main_nav") not in _NAV_LABELS:
-    st.session_state["_main_nav"] = _NAV_LABELS[0]
-_nav = st.radio(
-    "Section", _NAV_LABELS, key="_main_nav",
-    horizontal=True, label_visibility="collapsed",
-)
-if not _nav:
-    _nav = st.session_state.get("_main_nav") or _NAV_LABELS[0]
-
-# Analysis content moved into Ads tab below
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB — OCCASIONS (Occasion Runway)
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "🎁 Occasions":
+if _page == "occasions":
     from db.occasions import build_occasion_runway, _REGION_FLAG
-
-    st.markdown("# 🎁 Occasion Runway")
-    st.markdown(
-        f"<p style='color:{T['text_secondary']};font-size:0.92rem;'>"
-        "Gift mugs are occasion-driven. For each upcoming occasion (per market), "
-        "this shows which products will <b>run short</b> and the latest date to "
-        "<b>reorder from the factory</b> so stock lands in time.</p>",
-        unsafe_allow_html=True,
-    )
 
     _oc1, _oc2, _oc3 = st.columns(3)
     with _oc1:
@@ -613,19 +730,11 @@ if _nav == "🎁 Occasions":
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB — INVENTORY
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Inventory":
-    _INV_SUBTABS = ["📊 Overview", "📤 Upload Data", "📦 Long Storage", "🔍 Storage Audit",
-                    "✏️ Manual Entry", "📦 Productions", "🗂️ Stock to be Shipped", "🚢 Shipments", "↩️ Returns", "🐋 Large Orders"]
-    if st.session_state.get("_inv_nav") not in _INV_SUBTABS:
-        st.session_state["_inv_nav"] = _INV_SUBTABS[0]
-    _inv_nav = st.radio("Inventory section", _INV_SUBTABS, key="_inv_nav",
-                        horizontal=True, label_visibility="collapsed")
-    if not _inv_nav:
-        _inv_nav = st.session_state.get("_inv_nav") or _INV_SUBTABS[0]
-
-    # ── OVERVIEW ─────────────────────────────────────────────────────────────
-    if _inv_nav == "📊 Overview":
-        st.markdown("# 📦 Inventory Overview")
+# Stock pages share this block (and its imports); Exchange rates lives here too
+# because it was carved out of the stock upload page.
+if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
+    # ── STOCK OVERVIEW ───────────────────────────────────────────────────────
+    if _page == "stock":
         _cost_map_raw = get_cost_map_db()
         # get_inventory_overview expects {asin: landed_cost} not the full cost dict
         _cost_map_inv = {asin: v.get("landed_cost", 0) for asin, v in _cost_map_raw.items()}
@@ -659,12 +768,14 @@ if _nav == "📦 Inventory":
             st.markdown("</div>", unsafe_allow_html=True)
 
         if _overview.empty:
-            st.info("No inventory data yet. Go to **Upload Data** or **Manual Entry** to add stock.")
+            st.info("No inventory data yet — upload a stock report from each warehouse.")
+            st.page_link(_NAV_BY_ID["stock-upload"], label="Upload stock reports",
+                         icon=":material/upload_file:")
         else:
-            # ── Stock to Ship + per-draft-shipment columns ────────────────────
+            # ── Ready to ship + per-draft-shipment columns ────────────────────
             _shp_data = get_overview_shipment_data()
 
-            _STS_COL = "Stock to Ship"
+            _STS_COL = "Ready to ship"
             _overview[_STS_COL] = (
                 _overview["asin"].map(_shp_data["stock_to_ship"]).fillna(0).astype(int)
             )
@@ -897,8 +1008,7 @@ if _nav == "📦 Inventory":
                          column_config=_ovv_col_cfg)
 
     # ── UPLOAD DATA ───────────────────────────────────────────────────────────
-    if _inv_nav == "📤 Upload Data":
-        st.markdown("# 📤 Upload Inventory Data")
+    if _page == "stock-upload":
         _snap_date_upload = str(st.date_input("Snapshot date", value=date.today(), key="inv_snap_date"))
         st.divider()
 
@@ -1031,10 +1141,9 @@ if _nav == "📦 Inventory":
             st.success(f"✅ {_n} rows imported.")
             for w in _w: st.warning(w)
 
-        st.divider()
 
-        # ── FX Rates ──────────────────────────────────────────────────────────
-        st.markdown("### 💱 Exchange Rates")
+    # ── EXCHANGE RATES (Finance › Exchange rates) ─────────────────────────────
+    if _page == "fx-rates":
         from db.fx import Rates as _FxR, MONTHS as _FX_MONTHS, refresh as _fx_refresh
         _fxc = get_conn()
         _fxr = _FxR(_fxc)
@@ -1101,10 +1210,7 @@ if _nav == "📦 Inventory":
                 st.rerun()
 
     # ── MANUAL ENTRY ──────────────────────────────────────────────────────────
-    if _inv_nav == "✏️ Manual Entry":
-        st.markdown("# ✏️ Manual Inventory Entry")
-        st.markdown(f"<p style='color:{T['text_secondary']};font-size:0.85rem;'>For Production (unallocated units) and any ad-hoc corrections.</p>", unsafe_allow_html=True)
-        st.divider()
+    if _page == "production-stock":
 
         # Production entry
         st.markdown("### 🏗️ Production (unallocated)")
@@ -1134,27 +1240,9 @@ if _nav == "📦 Inventory":
                     st.warning("Enter an ASIN.")
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB — PROFIT
-# ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Products":
-    _PROF_SUBTABS = ["🏭 Suppliers", "🧩 Items", "📋 Products Catalog", "💰 FBA Fees"]
-    if st.session_state.get("_prof_nav") not in _PROF_SUBTABS:
-        st.session_state["_prof_nav"] = _PROF_SUBTABS[0]
-    _prof_nav = st.radio("Products section", _PROF_SUBTABS, key="_prof_nav",
-                         horizontal=True, label_visibility="collapsed")
-    if not _prof_nav:
-        _prof_nav = st.session_state.get("_prof_nav") or _PROF_SUBTABS[0]
-
-# ══════════════════════════════════════════════════════════════════════════════
 # TAB — SUPPLIERS
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Products" and _prof_nav == "🏭 Suppliers":
-    st.markdown("# 🏭 Suppliers")
-    st.markdown(
-        f"<p style='color:{T['text_secondary']};'>Manage your supplier and manufacturer contacts.</p>",
-        unsafe_allow_html=True
-    )
-    st.divider()
+if _page == "suppliers":
 
     _sup_list = get_suppliers()
 
@@ -1289,18 +1377,12 @@ if _nav == "📦 Products" and _prof_nav == "🏭 Suppliers":
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB — ITEMS
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Products" and _prof_nav == "🧩 Items":
-    st.markdown("# 🧩 Items")
-    st.markdown(
-        f"<p style='color:{T['text_secondary']};'>Raw items and components used to assemble products.</p>",
-        unsafe_allow_html=True
-    )
-    st.divider()
+if _page == "components":
 
     _item_list = get_items()
     _sup_list_for_items = get_suppliers()
 
-    with st.expander("📥 Import / Export Items CSV"):
+    with st.expander("📥 Import / Export Components CSV"):
         # ── Supplier reference ─────────────────────────────────────────────────
         if _sup_list_for_items:
             st.markdown("**✅ Valid supplier names** — copy exactly into your CSV:")
@@ -1322,7 +1404,7 @@ if _nav == "📦 Products" and _prof_nav == "🧩 Items":
             )
             st.divider()
 
-        # ── Download current items ─────────────────────────────────────────────
+        # ── Download current components ────────────────────────────────────────
         _ITEMS_COLS = [
             "part_id", "name", "supplier_name", "manufacturer_cost",
             "service_cost", "net_weight_grams", "hst_code_na", "hst_code_uk",
@@ -1335,9 +1417,9 @@ if _nav == "📦 Products" and _prof_nav == "🧩 Items":
         _items_csv_buf = io.StringIO()
         _items_export_df.to_csv(_items_csv_buf, index=False)
         st.download_button(
-            "⬇️ Download existing items as CSV",
+            "⬇️ Download existing components as CSV",
             data=_items_csv_buf.getvalue(),
-            file_name="items_export.csv",
+            file_name="components_export.csv",
             mime="text/csv",
             use_container_width=True,
         )
@@ -1350,7 +1432,7 @@ if _nav == "📦 Products" and _prof_nav == "🧩 Items":
         # Key is incremented after import so the widget resets and doesn't
         # re-trigger the import on the next rerun (avoids infinite loop).
         _items_csv = st.file_uploader(
-            "Upload Items CSV", type=["csv"],
+            "Upload Components CSV", type=["csv"],
             key=f"items_import_csv_{st.session_state['items_import_key']}",
         )
         if _items_csv:
@@ -1364,7 +1446,7 @@ if _nav == "📦 Products" and _prof_nav == "🧩 Items":
             if _imp_warns:
                 for w in _imp_warns:
                     st.warning(w)
-            st.success(f"✅ {_imp_n} items imported.")
+            st.success(f"✅ {_imp_n} components imported.")
 
     # ── Editable Items table (fixed-key pattern — no scroll reset) ───────────────
     _IEST = "item_state"   # session_state key: list of row dicts (includes _id)
@@ -1508,7 +1590,7 @@ if _nav == "📦 Products" and _prof_nav == "🧩 Items":
                         )
                     st.session_state.pop(_IEST, None)
                     st.session_state.pop(_IEK, None)
-                    st.success("✅ All items saved.")
+                    st.success("✅ All components saved.")
                     st.rerun()
                 except Exception as _e:
                     st.error(f"Save failed: {_e}")
@@ -1527,14 +1609,7 @@ if _nav == "📦 Products" and _prof_nav == "🧩 Items":
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB — PRODUCTS CATALOG
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Products" and _prof_nav == "📋 Products Catalog":
-    st.markdown("# 📋 Products Catalog")
-    st.markdown(
-        f"<p style='color:{T['text_secondary']};'>Assembled products with components, dimensions, "
-        f"and full landed-cost breakdown.</p>",
-        unsafe_allow_html=True
-    )
-    st.divider()
+if _page == "products":
 
     _cat_list = get_products_catalog()
     _items_for_cat = get_items()
@@ -1831,7 +1906,7 @@ if _nav == "📦 Products" and _prof_nav == "📋 Products Catalog":
     with _img_col2:
         st.caption(
             "Retrieves the real Amazon image URL for each product (from the listing page) "
-            "and saves it permanently. After fetching, images will appear in Overview and Returns tables.  \n"
+            "and saves it permanently. After fetching, images will appear in Stock overview and Returns.  \n"
             "You can also paste a URL directly in the **Image URL** column of the table above."
         )
 
@@ -1887,8 +1962,7 @@ if _nav == "📦 Products" and _prof_nav == "📋 Products Catalog":
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB — FBA FEES
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Products" and _prof_nav == "💰 FBA Fees":
-    st.markdown("### 💰 FBA Fees")
+if _page == "fba-fees":
     st.markdown(
         f"<p style='font-size:0.85rem;color:{T['text_secondary']};'>"
         "Download from Seller Central → Reports → Fulfillment → Fee Preview. "
@@ -2073,7 +2147,7 @@ if _nav == "📦 Products" and _prof_nav == "💰 FBA Fees":
 # ══════════════════════════════════════════════════════════════════════════════
 # INVENTORY SUB-TAB — LONG STORAGE ALERTS
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Inventory" and _inv_nav == "📦 Long Storage":
+if _page == "aged-stock":
     from db.aged_inventory import (
         import_aged_inventory_csv, get_aged_inventory_alerts,
         get_aged_inventory_snapshot_date, clear_aged_inventory,
@@ -2084,7 +2158,6 @@ if _nav == "📦 Inventory" and _inv_nav == "📦 Long Storage":
     init_aged_inventory_table(_aged_conn)
     _aged_conn.close()
 
-    st.markdown("## 📦 Long Storage Alerts")
     st.markdown(
         f"<p style='font-size:0.85rem;color:{T['text_secondary']};'>"
         "Download from Seller Central → Reports → Fulfillment → Fee Preview → "
@@ -2186,13 +2259,7 @@ if _nav == "📦 Inventory" and _inv_nav == "📦 Long Storage":
 # ══════════════════════════════════════════════════════════════════════════════
 # INVENTORY SUB-TAB — STORAGE FEE AUDIT
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Inventory" and _inv_nav == "🔍 Storage Audit":
-    st.markdown("# 🔍 Storage Fee Audit")
-    st.caption(
-        "Compare Amazon's **Monthly Storage Fees** against the fee re-derived from "
-        "our own product dimensions. Flags SKUs Amazon measures larger than we know "
-        "them to be — those are the disputable overcharges."
-    )
+if _page == "storage-fees":
 
     # ── Upload ────────────────────────────────────────────────────────────────
     with st.expander("📤 Upload Monthly Storage Fees report(s)", expanded=False):
@@ -2315,13 +2382,7 @@ if _nav == "📦 Inventory" and _inv_nav == "🔍 Storage Audit":
 # ══════════════════════════════════════════════════════════════════════════════
 # INVENTORY SUB-TAB — PRODUCTIONS
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Inventory" and _inv_nav == "📦 Productions":
-    st.markdown(
-        f"<p style='font-size:1.1rem;font-weight:700;margin:0 0 4px;'>🏭 Productions &nbsp;"
-        f"<span style='font-size:0.78rem;font-weight:400;color:{T['text_secondary']};'>"
-        f"Plan and track production runs by SKU.</span></p>",
-        unsafe_allow_html=True,
-    )
+if _page == "productions":
 
     _all_skus    = get_catalog_skus()
     _productions = get_productions()
@@ -2392,7 +2453,7 @@ if _nav == "📦 Inventory" and _inv_nav == "📦 Productions":
 
         # ── Single combined table ──────────────────────────────────────────────
         if not all_skus:
-            st.info("No SKUs in the Products catalog yet — add products with SKUs in the 📦 Products tab first.")
+            st.info("No SKUs in the Products catalog yet — add products with SKUs in Catalog › Products first.")
         else:
             # Pre-load catalog info once (avoids N+1 queries)
             sku_info              = get_sku_catalog_info()
@@ -2748,13 +2809,7 @@ if _nav == "📦 Inventory" and _inv_nav == "📦 Productions":
 # ══════════════════════════════════════════════════════════════════════════════
 # INVENTORY SUB-TAB 2 — STOCK TO BE SHIPPED
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Inventory" and _inv_nav == "🗂️ Stock to be Shipped":
-    st.markdown(
-        f"<p style='font-size:1.1rem;font-weight:700;margin:0 0 4px;'>🗂️ Stock to be Shipped &nbsp;"
-        f"<span style='font-size:0.78rem;font-weight:400;color:{T['text_secondary']};'>"
-        f"Unallocated cartons across all productions (excludes all shipments, draft and shipped).</span></p>",
-        unsafe_allow_html=True,
-    )
+if _page == "ready-to-ship":
 
     _stock_rows = get_stock_to_be_shipped()
 
@@ -2801,17 +2856,11 @@ if _nav == "📦 Inventory" and _inv_nav == "🗂️ Stock to be Shipped":
 # ══════════════════════════════════════════════════════════════════════════════
 # INVENTORY SUB-TAB 3 — SHIPMENTS
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Inventory" and _inv_nav == "🚢 Shipments":
+if _page == "shipments":
     # Shipments uses the catalog SKU list for its forms; define it here
     # (it was previously inherited from the Productions tab, which no
     # longer runs first under the lazy nav).
     _all_skus = get_catalog_skus()
-    st.markdown(
-        f"<p style='font-size:1.1rem;font-weight:700;margin:0 0 4px;'>🚢 Shipments &nbsp;"
-        f"<span style='font-size:0.78rem;font-weight:400;color:{T['text_secondary']};'>"
-        f"Create shipments and allocate cartons from available stock.</span></p>",
-        unsafe_allow_html=True,
-    )
 
     _all_shipments  = get_shipments()
     _ship_names     = [s["name"] for s in _all_shipments]
@@ -2978,7 +3027,7 @@ div:has(#ship-list-nav-marker) ~ div button {
                 if _no_items:
                     st.warning(
                         f"⚠️ {len(_no_items)} line(s) have no items linked. "
-                        "Add Part ID 1/2 to those products in the Products tab."
+                        "Set Part 1 / Part 2 (their components) for those products in Catalog › Products."
                     )
 
                 st.dataframe(
@@ -3442,8 +3491,7 @@ div:has(#ship-list-nav-marker) ~ div button {
 
 
     # ── RETURNS ───────────────────────────────────────────────────────────────
-if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
-    st.markdown("# ↩️ Amazon FBA Returns")
+if _page == "returns":
 
     # Result of the last import survives the st.rerun() that resets the uploader
     _ret_msg = st.session_state.pop("ret_import_msg", None)
@@ -3657,7 +3705,8 @@ if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
                              f"{_ret_ctx['orders_to']}." if _ret_ctx["orders_to"] else ""))
                 if _ret_ctx["unmatched"]:
                     _ret_e += (f" {_ret_ctx['unmatched']:,} returns received in this period belong to "
-                               "orders that aren't uploaded — upload the All Orders report that covers them.")
+                               "orders that aren't uploaded — upload the All Orders report that covers them "
+                               "(Sales › Units sold → Import).")
                 _ret_msgs.append(_ret_e)
             elif not _ret_missing:
                 _ret_msgs.append("The selected Region and Country don't overlap — pick a country in "
@@ -3980,15 +4029,9 @@ if _nav == "📦 Inventory" and _inv_nav == "↩️ Returns":
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB 3 — SALES DASHBOARD
-# ══════════════════════════════════════════════════════════════════════════════
-# ══════════════════════════════════════════════════════════════════════════════
 # INVENTORY SUB-TAB — LARGE ORDERS (return-risk)
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📦 Inventory" and _inv_nav == "🐋 Large Orders":
-    st.markdown("# 🐋 Large Orders — return risk")
-    st.caption("Large single-SKU orders (qty ≥ threshold) and their return / refund / "
-               "reimbursement status. Location is city / state / postcode only — no buyer names.")
+if _page == "large-orders":
     from db.large_orders import (full_analysis, get_lo_settings, save_lo_settings,
                                  import_reimbursements_csv, get_reimbursements_summary, case_text)
     from db.database import get_conn as _lo_get_conn
@@ -4066,7 +4109,7 @@ if _nav == "📦 Inventory" and _inv_nav == "🐋 Large Orders":
     _kr1[0].metric("Large lines", f"{_k['large_lines']:,}",
                    help=_lo_iso(f"שורות הזמנה גדולות בטבלה ({_k['orders']:,} הזמנות)."))
     _kr1[1].metric("Revenue", f"${_k['revenue_usd']:,.0f}",
-                   help=_lo_iso("סכום מחיר השורות בטבלה (Rev), מומר לדולר לפי שערי ההמרה בהגדרות."))
+                   help=_lo_iso("סכום מחיר השורות בטבלה (Rev), מומר לדולר לפי שערי ההמרה (Finance › Exchange rates)."))
     _kr1[2].metric("Refunds", f"${_k['refunds_usd']:,.0f}",
                    _lo_pct(_k["refunds_usd"], _k["revenue_usd"], "revenue"),
                    delta_color="off", delta_arrow="off",
@@ -4094,8 +4137,13 @@ if _nav == "📦 Inventory" and _inv_nav == "🐋 Large Orders":
             st.download_button(label, data=pd.DataFrame(rows).to_csv(index=False),
                                file_name=fname, mime="text/csv", key="dl_" + fname)
 
-    _lo_view = st.radio("View", ["📋 Tracker", "👥 Customers", "🏷️ Badge impact", "⚖️ Claims"],
-                        horizontal=True, key="lo_view", label_visibility="collapsed")
+    _LO_VIEWS = {"📋 Tracker": ":material/list_alt: Tracker",
+                 "👥 Customers": ":material/group: Customers",
+                 "🏷️ Badge impact": ":material/verified: Badge impact",
+                 "⚖️ Claims": ":material/gavel: Claims"}
+    _lo_view = st.segmented_control("View", list(_LO_VIEWS), format_func=_LO_VIEWS.get,
+                                    default="📋 Tracker", required=True, key="lo_view",
+                                    label_visibility="collapsed")
 
     if _lo_view == "📋 Tracker":
         _rows = _lo["lines"]
@@ -4293,31 +4341,14 @@ if _nav == "📦 Inventory" and _inv_nav == "🐋 Large Orders":
     _lo_conn.close()
 
 
-if _nav == "📈 Sales Dashboard":
-    # ── View toggle: Orders vs Bundles ────────────────────────────────────────
-    _sales_view = st.radio(
-        "View",
-        ["📊 Orders", "📦 Bundles", "🎯 Themes", "🗺️ Geography"],
-        horizontal=True,
-        key="sales_view_toggle",
-        label_visibility="collapsed",
-    )
-
-    st.markdown("<div style='margin:4px 0 8px;'></div>", unsafe_allow_html=True)
+if _page in ("units-sold", "bundles", "themes", "geography"):
 
     # ══════════════════════════════════════════════════════════════════════════
     # GEOGRAPHY VIEW — sales by state / province / city (where are we strong?)
     # ══════════════════════════════════════════════════════════════════════════
-    if _sales_view == "🗺️ Geography":
+    if _page == "geography":
         from db.geography import geo_sales_by_region, geo_sales_by_city, geo_coverage
         from datetime import date as _gdate, timedelta as _gtd
-
-        st.markdown(
-            f"<p style='font-size:1.1rem;font-weight:700;margin:0 0 4px;'>🗺️ Sales by Geography &nbsp;"
-            f"<span style='font-size:0.78rem;font-weight:400;color:{T['text_secondary']};'>"
-            f"Where you're strong — and where there's room to grow.</span></p>",
-            unsafe_allow_html=True,
-        )
 
         _gcc1, _gcc2 = st.columns([1.4, 1.4])
         with _gcc1:
@@ -4393,18 +4424,11 @@ if _nav == "📈 Sales Dashboard":
     # ══════════════════════════════════════════════════════════════════════════
     # THEMES VIEW — which product niche drives the business + what to develop next
     # ══════════════════════════════════════════════════════════════════════════
-    if _sales_view == "🎯 Themes":
+    if _page == "themes":
         from db.themes import (
             get_theme_performance, get_themes, get_all_products, get_theme_skus,
             create_theme, rename_theme, delete_theme, set_theme_skus,
             get_order_months,
-        )
-
-        st.markdown(
-            f"<p style='font-size:1.1rem;font-weight:700;margin:0 0 4px;'>🎯 Theme Performance &nbsp;"
-            f"<span style='font-size:0.78rem;font-weight:400;color:{T['text_secondary']};'>"
-            f"Which gift niche drives sales & profit — and where to expand next.</span></p>",
-            unsafe_allow_html=True,
         )
 
         # ── Theme editor ───────────────────────────────────────────────────
@@ -4671,14 +4695,7 @@ if _nav == "📈 Sales Dashboard":
     # ══════════════════════════════════════════════════════════════════════════
     # BUNDLES VIEW
     # ══════════════════════════════════════════════════════════════════════════
-    if _sales_view == "📦 Bundles":
-        st.markdown(
-            f"<p style='font-size:1.1rem;font-weight:700;margin:0 0 4px;'>📦 Bundle Sales &nbsp;"
-            f"<span style='font-size:0.78rem;font-weight:400;color:{T['text_secondary']};'>"
-            f"Units and revenue from Amazon Bundle Performance reports.</span></p>",
-            unsafe_allow_html=True,
-        )
-
+    if _page == "bundles":
         # ── Import ────────────────────────────────────────────────────────────
         with st.expander("📤 Import Bundle Performance CSV", expanded=(count_bundle_rows() == 0)):
             st.markdown(
@@ -4817,7 +4834,7 @@ if _nav == "📈 Sales Dashboard":
     # ORDERS VIEW (original content)
     # ══════════════════════════════════════════════════════════════════════════
 
-    if _sales_view == "📊 Orders":
+    if _page == "units-sold":
         # ── Import orders ─────────────────────────────────────────────────────────
         with st.expander("📤 Import Amazon Orders CSV", expanded=(count_orders() == 0)):
             st.markdown(
@@ -5478,7 +5495,7 @@ if _nav == "📈 Sales Dashboard":
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB — ADS
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📣 Ads":
+if _page == "ads":
     _placement_tab, = st.tabs(["📍 Placement"])
 
     with _placement_tab:
@@ -6615,7 +6632,7 @@ if _nav == "📣 Ads":
                 cost_map = get_cost_map_db()
                 st.success(f"✅ Product cost data loaded — break-even ROAS calculated dynamically for {len(cost_map)} products.")
             else:
-                st.warning("⚠️ No product cost data found. Using default ROAS target. Go to the **📦 Products** tab to set up.")
+                st.warning("⚠️ No product cost data found. Using default ROAS target. Set it up in **Catalog › Products**.")
                 cost_map = {}
 
             st.divider()
@@ -6667,7 +6684,7 @@ if _nav == "📣 Ads":
                 target_roas = st.number_input(
                     "Default Target ROAS",
                     min_value=1.0, max_value=20.0, value=float(TARGET_ROAS), step=0.5,
-                    help="Used for campaigns without a matching ASIN in Products & Costs."
+                    help="Used for campaigns without a matching ASIN in Catalog › Products."
                 )
             with pc2:
                 low_impr = st.number_input(
@@ -7171,7 +7188,7 @@ if _nav == "📣 Ads":
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 5 — AMAZON TRANSACTIONS
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "🛒 Amazon Transactions":
+if _page == "amazon-pnl":
     from db.amazon_module import (render_amazon_upload_ui, init_amazon_tables, MONTHS,
                                   NET_EX_TAX_SQL, TAX_OWED_SQL, TAX_COLLECTED_SQL,
                                   TAX_AD_ITC_SQL)
@@ -7180,8 +7197,6 @@ if _nav == "🛒 Amazon Transactions":
 
     _amz_conn = _amz_get_conn()
     init_amazon_tables(_amz_conn)   # no-op if tables exist
-
-    st.markdown("## 💰 Amazon P&L")
 
     # ── FX: the ECB monthly average of each amount's month (db/fx.py — one source
     #    for every screen); `when` = (year, month name) or 'YYYY-MM'.
@@ -7898,27 +7913,19 @@ if _nav == "🛒 Amazon Transactions":
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB — MONTHLY SUMMARY (deterministic stats + cached AI narrative)
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "📋 Monthly Summary":
+if _page == "monthly-review":
     from db.database import get_conn as _sum_get_conn
     from db.summary_module import (
         build_summary_stats, available_months, all_marketplaces,
         get_cached_summary, save_summary, MONTHS as _SUM_MONTHS,
     )
 
-    st.markdown("# 📋 Monthly Summary")
-    st.markdown(
-        "<p style='color:#666;font-size:0.9rem'>Current month vs previous month vs "
-        "same month last year — with dramatic-change flags, product movers, and an "
-        "AI-written executive summary (generated once per month, then cached).</p>",
-        unsafe_allow_html=True,
-    )
-
     _sum_conn = _sum_get_conn()
     _sum_months = available_months(_sum_conn)
 
     if not _sum_months:
-        st.info("No Amazon Order data yet — upload Transaction View files in the "
-                "🛒 Amazon Transactions tab first.")
+        st.info("No Amazon Order data yet — upload the Amazon transaction reports in "
+                "Finance › Amazon P&L first.")
     else:
         _sc1, _sc3 = st.columns([2, 1])
         with _sc1:
@@ -8142,7 +8149,7 @@ if _nav == "📋 Monthly Summary":
             # MoM
             st.markdown("#### 🎯 Theme Movers (revenue vs previous month)")
             st.caption("Curated gift-niche themes, across **all marketplaces** "
-                       "(from the Themes tab) — regardless of the scope above.")
+                       "(from Sales › Themes) — regardless of the scope above.")
             _render_theme_movers(_tm_mom)
 
             # YoY — same month last year
@@ -8196,7 +8203,7 @@ if _nav == "📋 Monthly Summary":
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 6 — CASH FORECAST
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "💰 Cash Forecast":
+if _page == "cash-forecast":
     from db.cashflow_module import (
         init_cashflow_tables, get_accounts, update_account_balance,
         get_items as _cf_get_items, add_item, update_item, delete_item, change_from_month, add_account,
@@ -8216,8 +8223,6 @@ if _nav == "💰 Cash Forecast":
         init_cashflow_tables(_cf_conn_new)
         st.session_state["_cf_conn"] = _cf_conn_new
     _cf_conn = st.session_state["_cf_conn"]
-
-    st.markdown("## 💰 Cash Forecast")
 
     # ── Settings bar (persisted in DB) ───────────────────────────────────────
     _s1, _s2, _s3, _s4 = st.columns([1, 1, 1, 1])
@@ -8582,8 +8587,8 @@ if _nav == "💰 Cash Forecast":
 
             # ── Inventory depletion note ───────────────────────────────────
             if _inv_basis is not None and not _inv_basis["snapshot_date"]:
-                st.caption("📦 No inventory reports yet — upload them in Inventory → 📤 Upload "
-                           "Data to see the stock value here.")
+                st.caption("📦 No inventory reports yet — upload them in Inventory › Upload "
+                           "stock reports to see the stock value here.")
             if _has_inv:
                 import datetime as _inv_dt
                 from db.inventory import LOCATIONS as _INV_LOCS
@@ -8685,7 +8690,7 @@ if _nav == "💰 Cash Forecast":
                     _cap.append(
                         ("Draft shipment counted" if len(_counted_drafts) == 1
                          else "Draft shipments counted")
-                        + " — mark a draft shipped in Inventory → 🚢 Shipments once it is sent:")
+                        + " — mark a draft shipped in Supply › Shipments once it is sent:")
                     for _dr in _counted_drafts:
                         _note = ""
                         if _dr["status"] == "partial":
@@ -8711,7 +8716,7 @@ if _nav == "💰 Cash Forecast":
                             f"${_dr['value']:,.0f}) already showed as inbound in the "
                             f"{_inv_lbl(_seen_loc)} report of {_inv_d(_seen_day)}, so the reports "
                             f"hold it and it is not counted again. Mark it shipped in "
-                            f"Inventory → 🚢 Shipments."
+                            f"Supply › Shipments."
                         )
                 for _st in _inv_basis["stale"]:
                     _lbl = _inv_lbl(_st["location"])
@@ -8725,7 +8730,11 @@ if _nav == "💰 Cash Forecast":
                             f"week before the inventory reports ({_inv_d(_snap)}). Stock that moved "
                             f"or sold since would be counted twice, so "
                             + ("it is" if _st["products"] == 1 else "they are")
-                            + " left out. Update it in Inventory → ✏️ Manual Entry."
+                            + " left out. "
+                            + (f"Upload a fresh China warehouse CSV in {_nav_where('stock-upload')}, listing "
+                               f"every ASIN still shown there (0 for any no longer in the warehouse)."
+                               if _st["location"] == "WH_CN" else
+                               f"Update it in {_nav_where('production-stock')}.")
                         )
                     else:
                         st.warning(
@@ -8734,7 +8743,7 @@ if _nav == "💰 Cash Forecast":
                             f"${_st['value']:,.0f}), more than a week before the other inventory "
                             f"reports ({_inv_d(_snap)}). Stock that moved or sold since would be "
                             f"counted twice, so it is left out. Upload a fresh {_lbl} report — "
-                            f"best on the same day as the others — in Inventory → 📤 Upload Data."
+                            f"best on the same day as the others — in {_nav_where('stock-upload')}."
                         )
                 for _pg in _inv_basis.get("pair_gaps", []):
                     st.warning(
@@ -8758,8 +8767,8 @@ if _nav == "💰 Cash Forecast":
                     st.warning(
                         f"⚠️ Inventory may run out by **{_zero_months[0]}** at the forecast sales "
                         f"pace (last year × growth). Consider restocking before that date. "
-                        f"New production counts here once it is entered — as a draft shipment, "
-                        f"or in Inventory → ✏️ Manual Entry → Production (not both)."
+                        f"New production counts here once it is entered — as a draft shipment "
+                        f"({_nav_where('shipments')}) or in {_nav_where('production-stock')} (not both)."
                     )
 
     # ════════════════════════════════════════════════════════════════════════
@@ -8870,8 +8879,8 @@ if _nav == "💰 Cash Forecast":
         _dp = get_amazon_deposits(_cf_usd_nis)
         _dp_thru = _cf_conn.execute("SELECT MAX(tx_date) FROM amazon_transactions").fetchone()[0]
         if _dp.empty or not _dp_thru:
-            _dp_rtl("לא נמצאו העברות של אמזון לבנק. העלו את דוחות העסקאות של אמזון בטאב "
-                    "<bdi>Amazon Transactions</bdi>.")
+            _dp_rtl("לא נמצאו העברות של אמזון לבנק. העלו את דוחות העסקאות של אמזון בעמוד "
+                    "<bdi>Finance › Amazon P&amp;L</bdi>.")
         else:
             _DEP, _CARD, _BASE, _FC = "הפקדות בפועל", "חיובי כרטיס", "פוטנציאל", "תחזית"
             _dp_hist = st.selectbox("History", [12, 18, 24], index=1, key="cf_dep_hist",
@@ -9320,12 +9329,10 @@ if _nav == "💰 Cash Forecast":
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 7 — DATA HEALTH
 # ══════════════════════════════════════════════════════════════════════════════
-if _nav == "🔔 Data Health":
+if _page == "data-health":
     from datetime import date as _dh_date
     from db.database import get_report_freshness
 
-    st.markdown("# 🔔 Data Health")
-    st.caption("Track when each report was last uploaded. Yellow = past recommended cadence. Red = overdue.")
 
     _dh_reports = get_report_freshness()
     _dh_today   = _dh_date.today()
@@ -9350,13 +9357,23 @@ if _nav == "🔔 Data Health":
     for r in _dh_reports:
         _dh_groups.setdefault(r["group"], []).append(r)
 
-    _GROUP_ORDER = ["Inventory", "Amazon Transactions", "Reimbursements", "FBA Fees",
+    _GROUP_ORDER = ["Orders", "Inventory", "Amazon Transactions", "Reimbursements", "FBA Fees",
                     "Aged Inventory", "Returns", "Advertising"]
+    # Where each report group is uploaded (page ids from _NAV_PAGES).
+    _DH_UPLOAD_PAGE = {"Orders": "units-sold", "Inventory": "stock-upload", "Amazon Transactions": "amazon-pnl",
+                       "Reimbursements": "large-orders", "FBA Fees": "fba-fees",
+                       "Aged Inventory": "aged-stock", "Returns": "returns", "Advertising": "ads"}
 
     for _grp in _GROUP_ORDER:
         if _grp not in _dh_groups:
             continue
         st.markdown(f"### {_grp}")
+        _dh_pid = _DH_UPLOAD_PAGE.get(_grp)
+        if _dh_pid in _NAV_BY_ID:
+            st.page_link(_NAV_BY_ID[_dh_pid],
+                         label=f"Upload in {_nav_where(_dh_pid)}"
+                               + (" — Upload Reports tab" if _dh_pid == "ads" else ""),
+                         icon=":material/upload:")
         _grp_rows = _dh_groups[_grp]
         _cols = st.columns(min(len(_grp_rows), 3))
         for i, rep in enumerate(_grp_rows):
@@ -9398,13 +9415,7 @@ if _nav == "🔔 Data Health":
 # TAB 8 — ADMIN  (admin role only)
 # ══════════════════════════════════════════════════════════════════════════════
 if tab_admin is not None:
-    if _nav == "⚙️ Admin":
-        st.markdown("# ⚙️ Admin")
-        st.markdown(
-            f"<p style='color:{T['text_secondary']};'>Maintenance tools. Use with care.</p>",
-            unsafe_allow_html=True,
-        )
-        st.divider()
+    if _page == "admin":
 
         st.markdown("### 🗑️ Reset Data")
 

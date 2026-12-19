@@ -14,7 +14,7 @@ Lookup order for (currency, month):
   2. the nearest month we have — the latest for the current month before its first
      fixing and for future (forecast) months, the earliest for months before our
      history;
-  3. the manual table fx_rates (Inventory → Upload Data → Exchange Rates, local
+  3. the manual table fx_rates (Finance › Exchange rates, local
      units per USD) — only for a currency the ECB doesn't quote;
   4. the USD pegs of AED / SAR;
   5. 1.0.
