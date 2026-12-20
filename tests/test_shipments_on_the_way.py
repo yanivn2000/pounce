@@ -209,6 +209,17 @@ class CanadaMirrors(Base):
         self.assertEqual(e["seen"], ("FBA_CA", f"{Y}-03-03"))
 
 
+    def test_copy_stays_a_copy_when_us_inbound_changed_in_between(self):
+        # A1 repeats US on Feb 1 and Mar 10; on Mar 3 (Canada alone) it lists
+        # a US inbound that neither US report shows — still the US units.
+        for day, us in ((f"{Y}-02-01", (100, 0, 4)), (f"{Y}-03-10", (90, 30, 2))):
+            self.report("FBA_US", day, {"A1": us})
+            self.report("FBA_CA", day, {"A1": us})
+        self.report("FBA_CA", f"{Y}-03-03", {"A1": (95, 12, 3)})
+        from db.cashflow_module import ca_mirror_asins
+        self.assertEqual(ca_mirror_asins(self.conn, f"{Y}-03-03"), {"A1"})
+
+
 class MarkReceived(Base):
     def test_mark_and_undo(self):
         sid = self.shipment("US sent", "US", f"{Y}-02-20", {"S1": 3}, status="shipped",

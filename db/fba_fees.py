@@ -232,40 +232,32 @@ def get_pick_pack_anomalies() -> pd.DataFrame:
           AND p.height_cm IS NOT NULL
     """, conn)
 
-    # Build a set of (asin_upper, location) that have stock in latest snapshot
+    # (asin_upper, location) with stock now: each location at its latest report
+    # (an ASIN that report doesn't list holds nothing there now).
     inv_df = pd.read_sql_query("""
-        SELECT UPPER(asin) AS asin, location, SUM(units_available + units_inbound) AS total_units
-        FROM inventory_snapshots
-        WHERE snapshot_date = (
-            SELECT MAX(snapshot_date) FROM inventory_snapshots AS s2
-            WHERE s2.asin = inventory_snapshots.asin AND s2.location = inventory_snapshots.location
-        )
-        GROUP BY UPPER(asin), location
+        SELECT UPPER(s.asin) AS asin, s.location,
+               SUM(COALESCE(s.units_available, 0) + COALESCE(s.units_inbound, 0)) AS total_units
+        FROM inventory_snapshots s
+        JOIN (SELECT location, MAX(snapshot_date) AS d FROM inventory_snapshots
+              GROUP BY location) latest
+          ON s.location = latest.location AND s.snapshot_date = latest.d
+        GROUP BY UPPER(s.asin), s.location
     """, conn)
+
+    # Remote Fulfillment (NARF): with no stock in Canada, Amazon lists the US
+    # units in the Canada report — Canada has none of its own, so its orders
+    # ship cross-border. The Cash forecast's rule (ca_mirror_asins) on the
+    # latest Canada report; such a row is not local Canada stock.
+    from db.cashflow_module import ca_mirror_asins
+    ca_day = conn.execute(
+        "SELECT MAX(snapshot_date) FROM inventory_snapshots WHERE location='FBA_CA'").fetchone()[0]
+    narf_asins = ca_mirror_asins(conn, ca_day) if ca_day else set()
     conn.close()
 
-    has_stock = set(
-        zip(inv_df[inv_df["total_units"] > 0]["asin"],
-            inv_df[inv_df["total_units"] > 0]["location"])
-    )
-
-    # Build CA→US mirrored-inventory set: ASINs where FBA_CA ≈ FBA_US (NARF/Remote Fulfillment)
-    # When enrolled in Remote Fulfillment with FBA, Amazon mirrors the US count into the CA
-    # inventory report — same physical stock, but fulfills cross-border. The tell is that
-    # CA and US unit counts are nearly identical (within 2% or 5 units, whichever is larger).
-    ca_units = inv_df[inv_df["location"] == "FBA_CA"].set_index("asin")["total_units"]
-    us_units = inv_df[inv_df["location"] == "FBA_US"].set_index("asin")["total_units"]
-    shared_asins = ca_units.index.intersection(us_units.index)
-    narf_asins = set()
-    for asin in shared_asins:
-        ca, us = ca_units[asin], us_units[asin]
-        if ca == 0 and us == 0:
-            narf_asins.add(asin)  # no stock in either — was NARF, now depleted
-            continue
-        diff = abs(ca - us)
-        threshold = max(5, 0.02 * max(ca, us))
-        if diff <= threshold:
-            narf_asins.add(asin)
+    has_stock = {
+        (a, loc) for a, loc, u in zip(inv_df["asin"], inv_df["location"], inv_df["total_units"])
+        if u > 0 and not (loc == "FBA_CA" and a in narf_asins)
+    }
 
     if df.empty:
         return pd.DataFrame()

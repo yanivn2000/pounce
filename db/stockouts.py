@@ -47,7 +47,7 @@ import pandas as pd
 from db.database import get_conn
 from db.occasions import (_fathers_day, _grandparents_day, _mothers_day, _nth_weekday,
                           _valentines)
-from db.cashflow_module import _narf_mirrors
+from db.cashflow_module import _mirror_finder
 
 # ══════════════════════════════ parameters ══════════════════════════════
 SERVING = {"amazon.com": "FBA_US", "amazon.ca": "FBA_CA", "amazon.co.uk": "FBA_UK"}
@@ -123,8 +123,8 @@ RECEIPT_TOL_SHARE = 0.05
 UB_BACKFILL_DAYS = 21           # the first report's upper bound reaches this far back
 LB_MAX_DAYS = 60                # the forward curve is trusted this long after a report
 MIRROR_ABS, MIRROR_SHARE = 5, 0.02   # Canada row = copy of the US row (Remote Fulfillment);
-                                # the rule itself is db.cashflow_module._narf_mirrors (same
-                                # tolerance), shared with the Cash Forecast
+                                # the rule itself is db.cashflow_module._mirror_finder /
+                                # _narf_mirrors (same tolerance), shared with the Cash Forecast
 MIRROR_NEAR_DAYS = 14           # a CA-only report borrows the nearest US report this close
                                 # (the Cash Forecast keeps its own _SAME_ROUND_DAYS)
 
@@ -401,24 +401,8 @@ def stock_tables(inp, P):
     seen = {}                                  # asin ever listed at loc
     for (loc, d), rows in rep.items():
         seen.setdefault(loc, set()).update(rows)
-    us_days = rep_days.get("FBA_US", [])
-    common = sorted(set(rep_days.get("FBA_CA", [])) & set(us_days))
-    mirror = {}                                # CA day -> set(asin)
-    for d in rep_days.get("FBA_CA", []):
-        ca = rep[("FBA_CA", d)]
-        if d in us_days:
-            mirror[d] = _narf_mirrors(ca, rep[("FBA_US", d)])
-            continue
-        found = set()
-        before = [x for x in common if x <= d]
-        if common:
-            x = before[-1] if before else common[0]
-            found |= _narf_mirrors(rep[("FBA_CA", x)], rep[("FBA_US", x)]) & set(ca)
-        near = sorted((x for x in us_days if abs(dix[x] - dix[d]) <= MIRROR_NEAR_DAYS),
-                      key=lambda x: (abs(dix[x] - dix[d]), x))
-        if near:
-            found |= _narf_mirrors(ca, rep[("FBA_US", near[0])])
-        mirror[d] = found
+    mirrors_for = _mirror_finder(rep, rep_days, MIRROR_NEAR_DAYS)    # CA day -> set(asin)
+    mirror = {d: mirrors_for(d) for d in rep_days.get("FBA_CA", [])}
     return dict(rep=rep, rep_days=rep_days, seen=seen, mirror=mirror)
 
 

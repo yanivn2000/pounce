@@ -843,20 +843,30 @@ def _report_rows(conn, locations=None) -> tuple[dict, dict]:
     return every, days_of
 
 
-def _mirror_finder(every: dict, days_of: dict):
+def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS):
     """mirrors_for(ca_day) → the ASINs of the FBA CA report of ca_day that
     repeat FBA US stock (Remote Fulfillment, _narf_mirrors): the US units, not
-    Canada's.
+    Canada's. The one rule for every screen (Cash forecast, Stock overview,
+    Stock-outs, FBA fees).
 
-    Judged against the US report of the same day. Without one: the mirrors of
-    the last day both reported (else the first) — each still a mirror only
-    while its inbound is a US inbound (that day's or the nearest US report's):
-    one that got its own Canada stock since lists Canada's inbound — plus ASINs
-    that match the nearest US report of the same round (a mirror is exact on
-    its own day, so a wider tolerance would take in real Canada stock)."""
+    Judged against the US report of the same day. Without one, by the days
+    both reported around it (common days):
+    - a mirror on the common day before AND the one after stays a mirror (the
+      US inbound may have changed in between; real Canada stock arriving and
+      gone again between two reports is not a case worth the risk);
+    - a mirror on only one of them (Canada stock came or went in between) is
+      a mirror on ca_day only while its inbound is a US inbound (of those days
+      or the nearest US report): one that got its own Canada stock lists
+      Canada's inbound;
+    - plus ASINs that match the nearest US report within near_days (a mirror is
+      exact on its own day, so a wider tolerance would take in real Canada
+      stock)."""
     us_days = days_of.get("FBA_US", [])
     common = sorted(set(days_of.get("FBA_CA", [])) & set(us_days))
     cache: dict[str, set] = {}
+
+    def on(x: str) -> set:
+        return _narf_mirrors(every[("FBA_CA", x)], every[("FBA_US", x)])
 
     def mirrors_for(ca_day: str) -> set:
         if ca_day not in cache:
@@ -864,16 +874,17 @@ def _mirror_finder(every: dict, days_of: dict):
             if ca_day in us_days:
                 found = _narf_mirrors(ca_rows, every[("FBA_US", ca_day)])
             else:
-                found = set()
-                near = sorted((x for x in us_days if _days_apart(x, ca_day) <= _SAME_ROUND_DAYS),
+                near = sorted((x for x in us_days if _days_apart(x, ca_day) <= near_days),
                               key=lambda x: (_days_apart(x, ca_day), x))
-                if common:
-                    before = [x for x in common if x <= ca_day]
-                    x = before[-1] if before else common[0]
-                    us_ib = [every[("FBA_US", d)] for d in [x] + near[:1]]
-                    found |= {a for a in _narf_mirrors(every[("FBA_CA", x)], every[("FBA_US", x)])
-                              if a in ca_rows
-                              and any(r.get(a, (0, 0, 0))[1] == ca_rows[a][1] for r in us_ib)}
+                before = [x for x in common if x < ca_day][-1:]
+                after = [x for x in common if x > ca_day][:1]
+                sides = [on(x) for x in before + after]
+                us_ib = [every[("FBA_US", d)] for d in before + after + near[:1]]
+                both = set.intersection(*sides) if len(sides) == 2 else set()
+                either = set().union(*sides)
+                found = {a for a in either if a in ca_rows and (
+                    a in both
+                    or any(r.get(a, (0, 0, 0))[1] == ca_rows[a][1] for r in us_ib))}
                 if near:
                     found |= _narf_mirrors(ca_rows, every[("FBA_US", near[0])])
             cache[ca_day] = found
