@@ -3,6 +3,8 @@ cashflow_module.py — Cash flow forecasting for EOS ONLINE LLC + EOS TRADE LTD
 """
 from __future__ import annotations
 
+import calendar
+
 import streamlit as st
 
 from db.database import get_conn as _get_conn_cf
@@ -382,6 +384,37 @@ def _amazon_monthly_net_cached(year: int, usd_nis: float,
     return result
 
 
+def get_amazon_daily_net(year: int, month: int, usd_nis: float) -> dict[int, float]:
+    """{day of month: net_usd} — get_amazon_monthly_net's net (transfers out, AGL
+    freight added back) of one month, per transaction day. It tells how the month's
+    payout spread over its days (see _month_rest_share)."""
+    return _amazon_daily_net_cached(year, month, usd_nis, _amztx_fp())
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _amazon_daily_net_cached(year: int, month: int, usd_nis: float,
+                             fp: tuple) -> dict[int, float]:
+    conn = _get_conn_cf()
+    try:
+        rates = _fx.Rates(conn)
+        tt = "','".join(_TRANSFER_TYPES)
+        agl_ph = ",".join("?" * len(_AGL_PRODUCT_DETAILS))
+        rows = conn.execute(
+            f"SELECT CAST(substr(tx_date, 9, 2) AS INTEGER), currency, SUM(net_total) - "
+            f"SUM(CASE WHEN product_details IN ({agl_ph}) THEN net_total ELSE 0 END) "
+            f"FROM amazon_transactions WHERE year=? AND month=? AND tx_type NOT IN ('{tt}') "
+            f"AND tx_date IS NOT NULL GROUP BY 1, 2",
+            [*_AGL_PRODUCT_DETAILS, year, MONTHS[month - 1]]).fetchall()
+    finally:
+        conn.close()
+    out: dict[int, float] = {}
+    for day, currency, val in rows:
+        if day:
+            out[int(day)] = out.get(int(day), 0.0) + _to_usd(
+                float(val or 0), currency or "USD", usd_nis, rates, (year, month))
+    return out
+
+
 def get_agl_monthly(usd_nis: float) -> dict[str, dict[str, float]]:
     """{'YYYY-MM': {'ship': usd, 'duty': usd}} — AGL international freight Amazon
     took from the balance, split into shipping and customs (duties & taxes). Keyed
@@ -576,10 +609,21 @@ def build_forecast(conn, months_ahead: int, usd_nis: float,
         # ── Amazon payout ──────────────────────────────────────────────────
         amz_payout_full = max(_base_month(_net, fy, fm, _through, amazon_growth), 0.0)
 
-        # Prorate for the month that contains balance_date
+        # The month that contains balance_date: only what is still to come after
+        # it, split the way the same month of the base year came in (a December
+        # brings in little after the 21st) — by days only when that month has no
+        # usable days.
+        split = None
         if _bdate.year == fy and _bdate.month == fm:
             days_in_month = calendar.monthrange(fy, fm)[1]
             prorate = max(days_in_month - _bdate.day, 0) / days_in_month
+            got = _month_rest_share(
+                _net, lambda yy, mm: get_amazon_daily_net(yy, mm, usd_nis),
+                fy, fm, _bdate.day, _through)
+            split = {"after": _bdate.isoformat(), "by_days": prorate,
+                     "share": got[0] if got else None, "year": got[1] if got else None}
+            if got:
+                prorate = got[0]
         else:
             prorate = 1.0
         amz_payout_used = amz_payout_full * prorate
@@ -598,7 +642,7 @@ def build_forecast(conn, months_ahead: int, usd_nis: float,
                 "name": "Amazon Payout (auto) Left", "direction": "in",
                 "amount": amz_payout_used, "currency": "USD",
                 "company": "LLC", "auto": True, "item_id": None,
-                "reference": False,
+                "reference": False, "split": split,
             })
 
         # ── Scheduled items ────────────────────────────────────────────────
@@ -1127,6 +1171,32 @@ def _base_month(history, y: int, m: int, complete_through: str | None,
             if v:
                 return v * (1 + growth) ** back
     return 0.0
+
+
+def _month_rest_share(history, daily, y: int, m: int, day: int,
+                      complete_through: str | None) -> tuple[float, int] | None:
+    """(share, year): the part of month m's payout still to come after `day` — what
+    the same month of the year _base_month takes as its base brought in after that
+    day, out of its whole month (a December takes in little after the 21st, a quiet
+    month about its share of days). None when that month's days don't add up to a
+    positive net (the caller then splits by days)."""
+    n_this = calendar.monthrange(y, m)[1]
+    if day >= n_this:
+        return 0.0, y
+    for back in (1, 2, 3):
+        if complete_through and _month_last_day(y - back, m) <= complete_through:
+            if not history(y - back).get(m):
+                continue
+            per_day = daily(y - back, m)
+            whole = sum(per_day.values())
+            if whole <= 0:
+                return None
+            n_then = calendar.monthrange(y - back, m)[1]
+            if day >= n_then:      # Feb 29 this year, none then: that day by its length
+                return (n_this - day) / n_this, y - back
+            rest = sum(v for d, v in per_day.items() if d > day)
+            return min(max(rest / whole, 0.0), 1.0), y - back
+    return None
 
 
 def adopt_measured_cogs_pct(conn, measured: float | None) -> bool:

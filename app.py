@@ -9478,6 +9478,28 @@ if _page == "cash-forecast":
                 use_container_width=True,
                 height=min(80 + 35 * len(_cf_row_labels), 700)
             )
+            # How the balance month's payout was split (cashflow_module._month_rest_share)
+            for _r in _cf_result:
+                _sp = next((f.get("split") for f in _r["flows"]
+                            if f.get("name") == "Amazon Payout (auto) Left" and f.get("split")), None)
+                if not _sp:
+                    continue
+                _mn = CF_MONTHS[_r["month"] - 1]
+                _after = date.fromisoformat(_sp["after"])
+                if _sp["share"] is not None:
+                    st.caption(
+                        f"💵 **Amazon Payout (auto) Left**, {_mn} {_r['year']}: the payout still to "
+                        f"come after the balance date ({_after.day} {_mn}) — "
+                        f"**{_sp['share']:.0%}** of the month, the share {_mn} {_sp['year']} "
+                        f"took in after {_after.day} {_mn} "
+                        f"(by days left it would be {_sp['by_days']:.0%}).")
+                else:
+                    st.caption(
+                        f"💵 **Amazon Payout (auto) Left**, {_mn} {_r['year']}: the payout still to "
+                        f"come after the balance date ({_after.day} {_mn}) — "
+                        f"{_sp['by_days']:.0%} of the month by days left: no earlier {_mn} has "
+                        f"daily data to split it by.")
+                break
 
             # ── Expense detail (grouped by company, collapsed by default) ──
             def _render_exp_detail(data, keys, label):
