@@ -706,6 +706,61 @@ def _so_now(res, mkts, causes=_SO_STOCK_CAUSES, min_conf="medium"):
     return held, short
 
 
+def _so_banner_he(held, shown_asins, weekly, has_grey, where) -> str:
+    """The Hebrew box above Units sold. held = the _so_now held rows shown (marketplace
+    and search applied); shown_asins = ASINs with a row in the table; where = the
+    Stock-outs page's menu path. Line 1 (when held): products short of stock now, per
+    market, units a day they are not selling, and those with no row. Line 2: what a
+    grey cell is, and where to see and mark the drops."""
+    lines = []
+    if held:
+        by_m = {}
+        for r in held:
+            by_m.setdefault(_SO_MKT.get(r["marketplace"], r["marketplace"]), set()).add(
+                str(r["asin"]).upper())
+        prods = {str(r["asin"]).upper() for r in held}
+        n = len(prods)
+        if len(by_m) == 1:
+            mk = f" ב-<bdi>{next(iter(by_m))}</bdi>"
+        else:
+            order = list(_SO_MKT.values())
+            mk = (" (<bdi>" + " · ".join(
+                f"{m} {len(by_m[m])}" for m in sorted(by_m, key=lambda m: (
+                    order.index(m) if m in order else len(order), m)))
+                  + "</bdi>" + ("; חלקם ביותר משוק אחד" if sum(map(len, by_m.values())) > n else "")
+                  + ")")
+        who = "למוצר אחד" if n == 1 else f"ל-{n} מוצרים"
+        text = f"📦 <b>עכשיו חסר מלאי {who}</b>{mk}."
+        lpd = sum(float(r.get("lost_per_day_7d") or 0) for r in held)
+        if round(lpd) >= 2:
+            text += (f" לפי ההערכה, בגלל זה לא נמכרות כ-<b><bdi>{lpd:,.0f}</bdi></b> יחידות ביום "
+                     "(ממוצע השבוע האחרון).")
+        elif round(lpd) == 1:
+            text += " לפי ההערכה, בגלל זה לא נמכרת כיחידה אחת ביום (ממוצע השבוע האחרון)."
+        else:
+            text += " המכירות עוד לא ירדו בגלל זה."
+        norow = len(prods - set(shown_asins))
+        if norow:
+            if n == 1:
+                text += " הוא לא מופיע בטבלה, כי לא מכר אף יחידה בתקופה שנבחרה."
+            elif norow == n:
+                text += " אף אחד מהם לא מופיע בטבלה, כי לא מכרו אף יחידה בתקופה שנבחרה."
+            elif norow == 1:
+                text += " אחד מהם לא מופיע בטבלה, כי לא מכר אף יחידה בתקופה שנבחרה."
+            else:
+                text += f" {norow} מהם לא מופיעים בטבלה, כי לא מכרו אף יחידה בתקופה שנבחרה."
+        lines.append(text)
+    tail = ("הרשימה המלאה, ואפשרות לסמן לכל ירידה אם היא באמת נבעה מהמלאי: "
+            f"<bdi>{where}</bdi>.")
+    if has_grey:
+        tail = (f"תא אפור: {'שבוע' if weekly else 'יום'} שבו חוסר המלאי הוריד לפחות רבע "
+                "מהמכירות הצפויות של המוצר. " + tail)
+    lines.append(tail)
+    return ("<div dir='rtl' style='border-right:4px solid #57606a;background:#f6f8fa;"
+            "padding:6px 12px;margin:0 0 0.5rem;font-size:0.86rem'>"
+            + "<br>".join(lines) + "</div>")
+
+
 def _so_day_lost(res, min_conf="medium"):
     """{(asin, marketplace): {day: units lost}} on the days of stock-caused drops."""
     out = {}
@@ -6233,33 +6288,11 @@ if _page in ("units-sold", "bundles", "themes", "geography"):
                 _so_vis = [r for r in _so_held
                            if not _so_q or _so_q in str(r["asin"]).upper()
                            or _so_q in str(r.get("name") or "").upper()]
-                if _so_vis:
-                    _so_by_m = {}
-                    for _r in _so_vis:
-                        _so_by_m.setdefault(_SO_MKT.get(_r["marketplace"], _r["marketplace"]),
-                                            set()).add(str(_r["asin"]).upper())
-                    _so_lpd = sum(float(r.get("lost_per_day_7d") or 0) for r in _so_vis)
-                    _so_vis_a = {str(r["asin"]).upper() for r in _so_vis}
-                    _so_norow = _so_vis_a - set(matrix["asin"].astype(str).str.upper())
-                    _so_n_he = ("מוצר <b>אחד</b>" if len(_so_vis_a) == 1
-                                else f"<b>{len(_so_vis_a)}</b> מוצרים")
-                    _so_norow_he = ("" if not _so_norow else
-                                    "; לאחד מהם אין שורה בטבלה כי לא מכר כלום בתקופה"
-                                    if len(_so_norow) == 1 else
-                                    f"; ל-<b>{len(_so_norow)}</b> מהם אין שורה בטבלה כי לא מכרו כלום בתקופה")
-                    _so_cell_he = "שבוע" if view_mode == "Weekly" else "יום"
-                    st.markdown(
-                        f"<div dir='rtl' style='border-right:4px solid #57606a;background:#f6f8fa;"
-                        f"padding:6px 12px;margin:0 0 0.5rem;font-size:0.86rem'>📦 מוגבלים במלאי "
-                        f"עכשיו: {_so_n_he} ("
-                        + " · ".join(f"<bdi>{_m} {len(_v)}</bdi>" for _m, _v in sorted(_so_by_m.items()))
-                        + f"), בערך <b><bdi>{_so_lpd:,.0f}</bdi></b> יחידות ליום שלא נמכרות"
-                        + _so_norow_he
-                        + f". תא אפור = {_so_cell_he} שבו מחסור במלאי (אזל או נמוך) עלה למוצר רבע "
-                        "מהמכירות או יותר. פירוט, ואפשרות לסמן אם הירידה באמת נבעה מהמלאי, ב-"
-                        f"<bdi>{_nav_where('stock-outs')}</bdi>.</div>",
-                        unsafe_allow_html=True,
-                    )
+                if _so_vis or _so_cells:
+                    _so_shown = set(matrix["asin"].astype(str).str.upper())
+                    st.markdown(_so_banner_he(_so_vis, _so_shown, view_mode == "Weekly",
+                                              bool(_so_cells), _nav_where("stock-outs")),
+                                unsafe_allow_html=True)
                 elif _so_res is None and st.session_state.get("_so_error"):
                     st.caption("⚠️ Stock-out marks are not shown: the stock-out detector could not "
                                f"run (see {_nav_where('stock-outs')}).")
