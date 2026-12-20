@@ -395,6 +395,17 @@ def _nav_where(pid: str) -> str:
     return f"{_s} › {_t}" if _s else _t
 
 
+def _ca_alone_text(day_iso: str) -> str:
+    """Warning for an FBA CA report with no FBA US report of the same day."""
+    from datetime import date as _d
+    _day = _d.fromisoformat(day_iso).strftime("%-d %b %Y")
+    return (f"🇨🇦 The FBA CA report of {_day} has no FBA US report from the same day. Canada "
+            f"rows that repeat US stock (Remote Fulfillment) are told apart by the US report of "
+            f"the same day; without it Pounce judges them by earlier reports and the shipments "
+            f"to Canada, and may count a few twice or leave a few out. Upload the FBA US report "
+            f"of {_day} in {_nav_where('stock-upload')}.")
+
+
 def _page_header(section: str, title: str, subtitle: str = "") -> None:
     st.markdown(
         f"<div style='margin:0 0 14px;'>"
@@ -1862,6 +1873,13 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                     f"the Canada report — Remote Fulfillment, Canada sells "
                     f"{'them' if _narf_n != 1 else 'it'} from US stock. Those are the US units, so "
                     f"they show 0 under FBA CA and count once, under FBA US, in Total and Value $.")
+            if LOCATIONS["FBA_CA"]["label"] in _active_cols:
+                from db.cashflow_module import ca_report_without_us as _ca_alone
+                _cc = get_conn()
+                _ca_day = _ca_alone(_cc)
+                _cc.close()
+                if _ca_day:
+                    st.warning(_ca_alone_text(_ca_day))
 
             # Units Amazon is searching for, worth a case if they linger
             _research_alerts = [a for a in get_inventory_alerts(_overview)
@@ -1918,6 +1936,13 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                     else:
                         st.success(f"✅ {_n} ASINs imported.")
                     for w in _w: st.warning(w)
+                    if _n and _loc == "FBA_CA":
+                        from db.cashflow_module import ca_report_without_us as _ca_alone
+                        _cc = get_conn()
+                        _ca_day = _ca_alone(_cc)
+                        _cc.close()
+                        if _ca_day == _snap_date_upload:
+                            st.info(_ca_alone_text(_ca_day))
 
         st.divider()
 
@@ -9855,6 +9880,9 @@ if _page == "cash-forecast":
                         f"{_inv_lbl(_pg['to'])} in between is counted twice or not at all. Upload "
                         f"both on the same day."
                     )
+                if (_inv_basis.get("ca_without_us")
+                        and _inv_basis["location_dates"].get("FBA_CA") == _inv_basis["ca_without_us"]):
+                    st.warning(_ca_alone_text(_inv_basis["ca_without_us"]))
                 _snap_age = (_inv_dt.date.today() - _inv_dt.date.fromisoformat(_snap)).days
                 if _snap_age > 14:
                     st.info(

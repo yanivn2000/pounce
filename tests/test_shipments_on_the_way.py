@@ -220,6 +220,52 @@ class CanadaMirrors(Base):
         self.assertEqual(ca_mirror_asins(self.conn, f"{Y}-03-03"), {"A1"})
 
 
+    def test_newest_canada_report_alone_keeps_copies_with_no_canada_shipment(self):
+        # Feb 1 both reported, A1 a copy. Mar 3: Canada uploaded alone, with a US
+        # inbound that moved since. No shipment to Canada holds A1 → still a copy.
+        self.report("FBA_US", f"{Y}-02-01", {"A1": (100, 0, 4)})
+        self.report("FBA_CA", f"{Y}-02-01", {"A1": (100, 0, 4)})
+        self.report("FBA_CA", f"{Y}-03-03", {"A1": (95, 12, 3)})
+        from db.cashflow_module import ca_mirror_asins, ca_report_without_us
+        self.assertEqual(ca_mirror_asins(self.conn, f"{Y}-03-03"), {"A1"})
+        self.assertEqual(ca_report_without_us(self.conn), f"{Y}-03-03")
+
+    def test_newest_canada_report_alone_with_a_canada_shipment_is_own_stock(self):
+        # The same, but a shipment to Canada holding A1 is on the way: the new
+        # inbound is Canada's own.
+        self.report("FBA_US", f"{Y}-02-01", {"A1": (100, 0, 4)})
+        self.report("FBA_CA", f"{Y}-02-01", {"A1": (100, 0, 4)})
+        self.shipment("CA one", "CA", f"{Y}-02-15", {"S1": 6}, status="shipped",
+                      shipped=f"{Y}-02-20")
+        self.report("FBA_CA", f"{Y}-03-03", {"A1": (2, 60, 0)})
+        from db.cashflow_module import ca_mirror_asins
+        self.assertEqual(ca_mirror_asins(self.conn, f"{Y}-03-03"), set())
+
+    def test_canada_stock_that_grew_with_no_canada_shipment_is_a_copy(self):
+        # Feb 1: Canada's own 30 (US 106). Mar 3, Canada alone: 64 and nothing
+        # sent to Canada → the US units now repeated in the Canada report.
+        self.report("FBA_US", f"{Y}-02-01", {"A1": (106, 0, 0)})
+        self.report("FBA_CA", f"{Y}-02-01", {"A1": (30, 0, 0)})
+        self.report("FBA_CA", f"{Y}-03-03", {"A1": (63, 0, 1)})
+        from db.cashflow_module import ca_mirror_asins
+        self.assertEqual(ca_mirror_asins(self.conn, f"{Y}-03-03"), {"A1"})
+        self.shipment("CA one", "CA", f"{Y}-02-15", {"S1": 6}, status="shipped",
+                      shipped=f"{Y}-02-20")
+        self.assertEqual(ca_mirror_asins(self.conn, f"{Y}-03-03"), set())
+
+    def test_a_canada_shipment_received_before_does_not_count(self):
+        # Received before the common day → it can't explain new Canada stock.
+        self.shipment("CA old", "CA", f"{Y}-01-05", {"S1": 6}, status="shipped",
+                      shipped=f"{Y}-01-06", received=f"{Y}-01-20 09:00:00")
+        self.report("FBA_US", f"{Y}-02-01", {"A1": (100, 0, 4)})
+        self.report("FBA_CA", f"{Y}-02-01", {"A1": (100, 0, 4)})
+        self.report("FBA_CA", f"{Y}-03-03", {"A1": (95, 12, 3)})
+        from db.cashflow_module import ca_mirror_asins, ca_report_without_us
+        self.assertEqual(ca_mirror_asins(self.conn, f"{Y}-03-03"), {"A1"})
+        self.report("FBA_US", f"{Y}-03-03", {"A1": (95, 12, 3)})
+        self.assertIsNone(ca_report_without_us(self.conn))
+
+
 class MarkReceived(Base):
     def test_mark_and_undo(self):
         sid = self.shipment("US sent", "US", f"{Y}-02-20", {"S1": 3}, status="shipped",

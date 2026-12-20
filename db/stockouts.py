@@ -47,7 +47,7 @@ import pandas as pd
 from db.database import get_conn
 from db.occasions import (_fathers_day, _grandparents_day, _mothers_day, _nth_weekday,
                           _valentines)
-from db.cashflow_module import _mirror_finder
+from db.cashflow_module import _mirror_finder, canada_shipments
 
 # ══════════════════════════════ parameters ══════════════════════════════
 SERVING = {"amazon.com": "FBA_US", "amazon.ca": "FBA_CA", "amazon.co.uk": "FBA_UK"}
@@ -286,7 +286,12 @@ def load_inputs(conn, start=None):
                          "WHERE COALESCE(asin,'')<>'' GROUP BY 1")
     nm = dict(zip(titles["asin"], titles["name"]))
     nm.update({a: n for a, n in zip(names["asin"], names["name"]) if n})
-    return {"orders": orders, "inv": inv, "notes": notes, "themes": themes, "names": nm}
+    try:
+        ca_ship = canada_shipments(conn)
+    except sqlite3.OperationalError:         # no shipment tables: inbound test only
+        ca_ship = None
+    return {"orders": orders, "inv": inv, "notes": notes, "themes": themes, "names": nm,
+            "ca_ship": ca_ship}
 
 
 def complete_end(orders):
@@ -401,7 +406,8 @@ def stock_tables(inp, P):
     seen = {}                                  # asin ever listed at loc
     for (loc, d), rows in rep.items():
         seen.setdefault(loc, set()).update(rows)
-    mirrors_for = _mirror_finder(rep, rep_days, MIRROR_NEAR_DAYS)    # CA day -> set(asin)
+    mirrors_for = _mirror_finder(rep, rep_days, MIRROR_NEAR_DAYS,    # CA day -> set(asin)
+                                 ca_ship=inp.get("ca_ship"))
     mirror = {d: mirrors_for(d) for d in rep_days.get("FBA_CA", [])}
     return dict(rep=rep, rep_days=rep_days, seen=seen, mirror=mirror)
 

@@ -843,7 +843,40 @@ def _report_rows(conn, locations=None) -> tuple[dict, dict]:
     return every, days_of
 
 
-def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS):
+def canada_shipments(conn) -> dict:
+    """UPPER(asin) → [(created day, received day or None)] of every shipment to
+    Canada (draft or shipped) that holds it: the only way Canada gets stock of
+    its own."""
+    has_received = "received_at" in {r[1] for r in conn.execute("PRAGMA table_info(shipments)")}
+    out: dict[str, list] = {}
+    for asin, created, received in conn.execute(f"""
+        SELECT DISTINCT pc.asin, substr(sh.created_at, 1, 10),
+               {"substr(sh.received_at, 1, 10)" if has_received else "NULL"}
+        FROM shipments sh
+        JOIN shipment_lines sl ON sl.shipment_id = sh.id
+        JOIN (SELECT UPPER(sku) AS usku, MAX(UPPER(asin)) AS asin FROM products_catalog
+              WHERE COALESCE(sku, '') <> '' GROUP BY UPPER(sku)) pc ON pc.usku = UPPER(sl.sku)
+        WHERE UPPER(TRIM(COALESCE(sh.destination, ''))) = 'CA'
+          AND sh.status IN ('draft', 'shipped') AND pc.asin IS NOT NULL"""):
+        out.setdefault(asin, []).append((created or "", received))
+    return out
+
+
+def ca_report_without_us(conn) -> str | None:
+    """The latest FBA CA report day when no FBA US report has that day, else None.
+    Copies of US stock (Remote Fulfillment) are told apart by the US report of
+    the same day; without one they are judged from earlier reports."""
+    ca = conn.execute("SELECT MAX(snapshot_date) FROM inventory_snapshots "
+                      "WHERE location = 'FBA_CA'").fetchone()[0]
+    if not ca:
+        return None
+    us = conn.execute("SELECT 1 FROM inventory_snapshots WHERE location = 'FBA_US' "
+                      "AND snapshot_date = ? LIMIT 1", (ca,)).fetchone()
+    return None if us else ca
+
+
+def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS,
+                   ca_ship: dict | None = None):
     """mirrors_for(ca_day) → the ASINs of the FBA CA report of ca_day that
     repeat FBA US stock (Remote Fulfillment, _narf_mirrors): the US units, not
     Canada's. The one rule for every screen (Cash forecast, Stock overview,
@@ -855,9 +888,18 @@ def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS
       US inbound may have changed in between; real Canada stock arriving and
       gone again between two reports is not a case worth the risk);
     - a mirror on only one of them (Canada stock came or went in between) is
-      a mirror on ca_day only while its inbound is a US inbound (of those days
-      or the nearest US report): one that got its own Canada stock lists
+      a mirror on ca_day while its inbound is a US inbound (of those days or
+      the nearest US report): one that got its own Canada stock lists
       Canada's inbound;
+    - a mirror on the common day before with none after (the newest Canada
+      report uploaded alone) also stays a mirror when no shipment to Canada
+      (ca_ship, canada_shipments) can have brought stock of its own: one
+      created by ca_day and not received by that day before. US inbound moves
+      between rounds, so the inbound test alone would count US units twice;
+    - on that newest report alone, a row that grew past the Canada row of the
+      common day before (by more than 5 units / 2%) with no such shipment is a
+      copy too: Canada's own stock only grows from shipments to Canada (an
+      ASIN that turned into a copy after the last common day);
     - plus ASINs that match the nearest US report within near_days (a mirror is
       exact on its own day, so a wider tolerance would take in real Canada
       stock)."""
@@ -867,6 +909,9 @@ def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS
 
     def on(x: str) -> set:
         return _narf_mirrors(every[("FBA_CA", x)], every[("FBA_US", x)])
+
+    def own_stock_possible(a: str, since: str, upto: str) -> bool:
+        return any(c <= upto and (r is None or r > since) for c, r in ca_ship.get(a, ()))
 
     def mirrors_for(ca_day: str) -> set:
         if ca_day not in cache:
@@ -884,7 +929,16 @@ def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS
                 either = set().union(*sides)
                 found = {a for a in either if a in ca_rows and (
                     a in both
-                    or any(r.get(a, (0, 0, 0))[1] == ca_rows[a][1] for r in us_ib))}
+                    or any(r.get(a, (0, 0, 0))[1] == ca_rows[a][1] for r in us_ib)
+                    or (ca_ship is not None and before and not after
+                        and a in sides[0] and not own_stock_possible(a, before[0], ca_day)))}
+                if ca_ship is not None and before and not after:
+                    prev = every[("FBA_CA", before[0])]
+                    for a, row in ca_rows.items():
+                        now_t, was_t = sum(row), sum(prev.get(a, (0, 0, 0)))
+                        if (a not in found and now_t > was_t + max(5, 0.02 * now_t)
+                                and not own_stock_possible(a, before[0], ca_day)):
+                            found.add(a)
                 if near:
                     found |= _narf_mirrors(ca_rows, every[("FBA_US", near[0])])
             cache[ca_day] = found
@@ -898,7 +952,7 @@ def ca_mirror_asins(conn, ca_day: str) -> set:
     every, days_of = _report_rows(conn, ("FBA_US", "FBA_CA"))
     if ("FBA_CA", ca_day) not in every:
         return set()
-    return _mirror_finder(every, days_of)(ca_day)
+    return _mirror_finder(every, days_of, ca_ship=canada_shipments(conn))(ca_day)
 
 
 def _next_month_start(y: int, m: int) -> str:
@@ -941,10 +995,11 @@ def get_inventory_value_basis(conn) -> dict:
            "narf": {"asins": [], "units": 0, "value": 0.0},
            "stale": [], "incoming": [], "incoming_value": 0.0, "incoming_units_by_asin": {},
            "draft_value": 0.0, "transit_value": 0.0,
-           "pairs_aligned": [], "pair_gaps": [], "freight_in_cost": False}
+           "pairs_aligned": [], "pair_gaps": [], "freight_in_cost": False,
+           "ca_without_us": ca_report_without_us(conn)}
 
     every, days_of = _report_rows(conn)
-    mirrors_for = _mirror_finder(every, days_of)
+    mirrors_for = _mirror_finder(every, days_of, ca_ship=canada_shipments(conn))
 
     latest = {loc: days[-1] for loc, days in days_of.items()}
     votes = [latest[loc] for loc in _REPORT_LOCATIONS if loc in latest] \
