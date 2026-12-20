@@ -1241,6 +1241,10 @@ def _migrate_shipments(conn: sqlite3.Connection):
         if "address" not in cols:
             conn.execute("ALTER TABLE shipments ADD COLUMN address TEXT")
             conn.commit()
+        # When a shipped shipment was marked received (NULL = still on the way)
+        if "received_at" not in cols:
+            conn.execute("ALTER TABLE shipments ADD COLUMN received_at TEXT")
+            conn.commit()
     except Exception:
         pass
 

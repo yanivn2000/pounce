@@ -732,25 +732,35 @@ _SAME_ROUND_DAYS = 7
 # are that close (in the same round), else flagged.
 _PAIRED_LOCATIONS = (("AWD_US", "FBA_US"), ("3PL_UK", "FBA_UK"))
 _PAIR_DAYS = 2
-# Where a draft shipment's goods show up once Amazon / the 3PL sees them coming,
-# in matching order. A destination not listed (China, unknown) is never matched:
-# the draft counts until it is marked shipped.
+# Where a shipment's goods show up once Amazon / the 3PL sees them coming, in
+# matching order. A destination not listed (China, unknown) is never matched: a
+# draft counts until it is marked shipped, a shipment on the way until it is
+# marked received.
 _DRAFT_DEST_LOCATIONS = {
     "US": ("AWD_US", "FBA_US"),
     "CA": ("FBA_CA",),
     "UK": ("3PL_UK", "FBA_UK"),
 }
-# A draft has arrived once at least this share of its units appeared as NEW
-# inbound, ASIN by ASIN, in a report of a location that is counted now. New =
-# above what that location still listed from before the draft existed, and
-# above what an earlier draft that arrived since still has listed (inbound
-# that was ever lower in between can't be the old one any more); at FBA US
-# also above what left AWD US since (AWD → FBA transfers).
+# A shipment (draft, or shipped and not yet received) has arrived once at least
+# this share of its units appeared as NEW inbound, ASIN by ASIN, in a report of
+# a location that is counted now. New = above what that location still listed
+# from before the shipment was created, and above what an earlier shipment that
+# arrived since still has listed (inbound that was ever lower in between can't
+# be the old one any more); at FBA US also above what left AWD US since (AWD →
+# FBA transfers).
 _DRAFT_ARRIVED = 0.9
-# From this share on, a draft that hasn't arrived gets a note: part of it may
+# From this share on, a shipment that hasn't arrived gets a note: part of it may
 # have been sent. It still counts in full — inbound that size can also be other
 # shipments or AWD → FBA transfers.
 _DRAFT_PARTIAL = 0.1
+# Locations whose reports list no inbound: goods show up only once received,
+# as stock on hand. There New = growth in stock on hand since the last report
+# before the shipment was created (less what earlier shipments that arrived
+# since brought). Stock sent on in between makes it read low, never high.
+_ONHAND_ONLY_LOCATIONS = ("3PL_UK",)
+# A shipment on the way longer than this gets a note: it has probably been
+# received (FBA can receive one between two reports, never listing it inbound).
+_ON_THE_WAY_DAYS = 60
 
 _SOLD_SQL = ("COALESCE(order_status, '') <> 'Cancelled' AND COALESCE(asin, '') <> ''")
 
@@ -827,12 +837,14 @@ def get_inventory_value_basis(conn) -> dict:
     _SAME_ROUND_DAYS older than the reference goes to 'stale', not counted.
     FBA_CA rows that mirror FBA_US (Remote Fulfillment) go to 'narf', not counted.
 
-    Drafts: shipments with status 'draft' (cartons × carton_units). One that
-    arrived (see _DRAFT_ARRIVED) is held by the reports: status 'arrived', not
-    counted. One partly showing as new inbound gets status 'partial', one whose
-    products are listed as inbound in that size but not as new 'unclear' (both a
-    note); they still count in full. pairs_aligned / pair_gaps: see
-    _PAIRED_LOCATIONS.
+    Incoming: shipments not in the reports yet (cartons × carton_units) — drafts
+    (kind 'draft') and shipped ones not marked received (kind 'in_transit').
+    One that arrived (see _DRAFT_ARRIVED) is held by the reports: status
+    'arrived', not counted. One partly showing as new inbound gets status
+    'partial', one whose products are listed as inbound in that size but not as
+    new 'unclear' (both a note); they still count in full. incoming_value /
+    incoming_units_by_asin = what is counted, split into draft_value and
+    transit_value. pairs_aligned / pair_gaps: see _PAIRED_LOCATIONS.
     """
     import datetime as _dt
     from db.productions import get_unified_unit_cost_map
@@ -844,7 +856,8 @@ def get_inventory_value_basis(conn) -> dict:
     out = {"snapshot_date": None, "onhand_value": 0.0, "onhand_units": 0,
            "units_by_asin": {}, "by_location": {}, "location_dates": {},
            "narf": {"asins": [], "units": 0, "value": 0.0},
-           "stale": [], "drafts": [], "draft_value": 0.0, "draft_units_by_asin": {},
+           "stale": [], "incoming": [], "incoming_value": 0.0, "incoming_units_by_asin": {},
+           "draft_value": 0.0, "transit_value": 0.0,
            "pairs_aligned": [], "pair_gaps": [], "freight_in_cost": False}
 
     # Every report row: {(location, date): {asin: (available, inbound, reserved)}}
@@ -877,12 +890,18 @@ def get_inventory_value_basis(conn) -> dict:
                 found = _narf_mirrors(ca_rows, every[("FBA_US", ca_day)])
             else:
                 found = set()
+                near = sorted((x for x in us_days if _days_apart(x, ca_day) <= _SAME_ROUND_DAYS),
+                              key=lambda x: (_days_apart(x, ca_day), x))
                 if common:
                     before = [x for x in common if x <= ca_day]
                     x = before[-1] if before else common[0]
-                    found |= _narf_mirrors(every[("FBA_CA", x)], every[("FBA_US", x)]) & set(ca_rows)
-                near = sorted((x for x in us_days if _days_apart(x, ca_day) <= _SAME_ROUND_DAYS),
-                              key=lambda x: (_days_apart(x, ca_day), x))
+                    # Still a mirror only while its inbound is a US inbound
+                    # (that day's or the nearest US report's): one that got
+                    # its own Canada stock since lists Canada's inbound.
+                    us_ib = [every[("FBA_US", d)] for d in [x] + near[:1]]
+                    found |= {a for a in _narf_mirrors(every[("FBA_CA", x)], every[("FBA_US", x)])
+                              if a in ca_rows
+                              and any(r.get(a, (0, 0, 0))[1] == ca_rows[a][1] for r in us_ib)}
                 if near:
                     found |= _narf_mirrors(ca_rows, every[("FBA_US", near[0])])
             _mirror_cache[ca_day] = found
@@ -971,7 +990,7 @@ def get_inventory_value_basis(conn) -> dict:
     except Exception:
         pass
 
-    # ── Drafts ────────────────────────────────────────────────────────────────
+    # ── Incoming: drafts + shipments on the way ───────────────────────────────
     def inbound(loc: str, day: str, a: str) -> float:
         rows = every.get((loc, day), {})
         if a not in rows or (loc == "FBA_CA" and a in mirrors_for(day)):
@@ -979,9 +998,11 @@ def get_inventory_value_basis(conn) -> dict:
         return rows[a][1]
 
     # One catalog row per SKU (a SKU listed twice must not double the units).
-    drows = conn.execute("""
-        SELECT sh.id, sh.name, sh.destination, sh.created_at, pc.asin,
-               SUM(sl.num_cartons * COALESCE(pc.carton_units, 0))
+    # A DB without received_at (not migrated) has no shipment on the way.
+    has_received = "received_at" in {r[1] for r in conn.execute("PRAGMA table_info(shipments)")}
+    drows = conn.execute(f"""
+        SELECT sh.id, sh.name, sh.destination, sh.created_at, sh.status, sh.updated_at,
+               pc.asin, SUM(sl.num_cartons * COALESCE(pc.carton_units, 0))
         FROM shipments sh
         JOIN shipment_lines sl ON sl.shipment_id = sh.id
         LEFT JOIN (SELECT UPPER(sku) AS usku, MAX(UPPER(asin)) AS asin,
@@ -989,13 +1010,18 @@ def get_inventory_value_basis(conn) -> dict:
                    FROM products_catalog WHERE COALESCE(sku, '') <> ''
                    GROUP BY UPPER(sku)) pc ON pc.usku = UPPER(sl.sku)
         WHERE sh.status = 'draft'
+              {"OR (sh.status = 'shipped' AND sh.received_at IS NULL)" if has_received else ""}
         GROUP BY sh.id, pc.asin
         ORDER BY sh.created_at, sh.id
     """).fetchall()
     drafts: dict[int, dict] = {}
-    for sid, name, dest, created, asin, units in drows:
+    for sid, name, dest, created, status, updated, asin, units in drows:
+        transit = status == "shipped"
         d = drafts.setdefault(sid, {"id": sid, "name": name, "destination": dest,
-                                    "created": (created or "")[:10], "by_asin": {}})
+                                    "created": (created or "")[:10],
+                                    "kind": "in_transit" if transit else "draft",
+                                    "shipped": (updated or "")[:10] if transit else None,
+                                    "by_asin": {}})
         if asin and units:
             d["by_asin"][asin] = d["by_asin"].get(asin, 0) + units
 
@@ -1020,6 +1046,18 @@ def get_inventory_value_basis(conn) -> dict:
         moved = awd_outflow(a, base_day, day) if loc == "FBA_US" and base_day else 0.0
         return max(0.0, inbound(loc, day, a) - base - taken - moved)
 
+    def new_onhand(loc: str, day: str, a: str, created: str) -> float:
+        """For a location that lists no inbound (_ONHAND_ONLY_LOCATIONS): stock
+        on `day` above the last report before the shipment was created, less
+        what earlier shipments matched to it since brought. With no report
+        before, there is nothing to measure from: 0."""
+        before = [x for x in days_of.get(loc, []) if x < created]
+        if not before:
+            return 0.0
+        tot = lambda x: sum(every.get((loc, x), {}).get(a, (0, 0, 0)))
+        taken = sum(u for cday, u in claimed.get((loc, a), []) if before[-1] < cday <= day)
+        return max(0.0, tot(day) - tot(before[-1]) - taken)
+
     def awd_outflow(a: str, d_from: str, d_to: str) -> float:
         """Units AWD US held less on d_to than on d_from: sent on to FBA US,
         where they show as inbound — not a new shipment."""
@@ -1039,7 +1077,8 @@ def get_inventory_value_basis(conn) -> dict:
                 day = day_of(loc)
                 if not day or need <= 0:
                     continue
-                take = min(need, new_inbound(loc, day, a, created))
+                new = new_onhand if loc in _ONHAND_ONLY_LOCATIONS else new_inbound
+                take = min(need, new(loc, day, a, created))
                 if take > 0:
                     claims.append(((loc, day, a), take))
                     need -= take
@@ -1054,7 +1093,8 @@ def get_inventory_value_basis(conn) -> dict:
         locs = [loc for loc in _DRAFT_DEST_LOCATIONS.get(dest, ())
                 if loc in out["location_dates"] and loc not in _MANUAL_LOCATIONS]
         entry = {"id": d["id"], "name": d["name"], "destination": d["destination"],
-                 "created": d["created"], "units": int(units), "value": value,
+                 "created": d["created"], "kind": d["kind"], "shipped": d["shipped"],
+                 "units": int(units), "value": value,
                  "status": "counted", "seen": None, "matched_pct": 0.0}
         if units and locs and d["created"]:
             for day in sorted({x for loc in locs for x in days_of[loc]
@@ -1086,10 +1126,11 @@ def get_inventory_value_basis(conn) -> dict:
                         entry.update(status="unclear", seen=(top, out["location_dates"][top]),
                                      matched_pct=listed / units * 100)
         if entry["status"] != "arrived":
-            out["draft_value"] += value
+            out["incoming_value"] += value
+            out["transit_value" if d["kind"] == "in_transit" else "draft_value"] += value
             for a, u in d["by_asin"].items():
-                out["draft_units_by_asin"][a] = out["draft_units_by_asin"].get(a, 0) + u
-        out["drafts"].append(entry)
+                out["incoming_units_by_asin"][a] = out["incoming_units_by_asin"].get(a, 0) + u
+        out["incoming"].append(entry)
     return out
 
 
@@ -1293,7 +1334,7 @@ def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
     from db.productions import get_unified_unit_cost_map
 
     basis = basis or get_inventory_value_basis(conn)
-    start_value = basis["onhand_value"] + basis["draft_value"]
+    start_value = basis["onhand_value"] + basis["incoming_value"]
     if not basis["snapshot_date"] or start_value <= 0:
         return []
 
@@ -1324,8 +1365,8 @@ def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
     act_end = {mkt: max(s, min(date.fromisoformat(imported_to[mkt]), today))
                if mkt in imported_to else s for mkt, s in starts.items()}
 
-    held = {a: basis["units_by_asin"].get(a, 0) + basis["draft_units_by_asin"].get(a, 0)
-            for a in set(basis["units_by_asin"]) | set(basis["draft_units_by_asin"])}
+    held = {a: basis["units_by_asin"].get(a, 0) + basis["incoming_units_by_asin"].get(a, 0)
+            for a in set(basis["units_by_asin"]) | set(basis["incoming_units_by_asin"])}
 
     # ── Actual sales ─────────────────────────────────────────────────────────
     sold: dict[str, float] = {}

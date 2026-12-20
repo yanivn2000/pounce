@@ -9,6 +9,12 @@ Stock model
 
 Drafts reserve stock immediately so you can never over-commit.
 Once a shipment is marked "shipped" it is locked permanently.
+
+A shipped shipment is on the way until it is marked received (received_at).
+The Cash forecast counts it on top of the inventory reports while it is on the
+way and its goods don't show in the destination's report yet
+(cashflow_module.get_inventory_value_basis). Received can be undone; shipped
+can't.
 """
 
 from .database import get_conn
@@ -42,7 +48,8 @@ def get_shipments() -> list[dict]:
     """Return all shipments, newest first."""
     conn = get_conn()
     rows = conn.execute("""
-        SELECT id, name, destination, status, notes, created_at, updated_at
+        SELECT id, name, destination, status, notes, created_at, updated_at,
+               received_at
         FROM shipments
         ORDER BY id DESC
     """).fetchall()
@@ -53,7 +60,8 @@ def get_shipments() -> list[dict]:
 def get_shipment(shipment_id: int) -> dict | None:
     conn = get_conn()
     row = conn.execute(
-        "SELECT id, name, destination, address, status, notes FROM shipments WHERE id=?",
+        "SELECT id, name, destination, address, status, notes, updated_at, received_at "
+        "FROM shipments WHERE id=?",
         (shipment_id,)
     ).fetchone()
     conn.close()
@@ -105,6 +113,22 @@ def mark_shipped(shipment_id: int):
             SET status='shipped', updated_at=datetime('now')
             WHERE id=?
         """, (shipment_id,))
+    conn.close()
+
+
+def mark_received(shipment_id: int, received: bool = True):
+    """Mark a shipped shipment received (or, received=False, on the way again).
+    updated_at is left alone: after shipping it is the day it was shipped."""
+    conn = get_conn()
+    with conn:
+        if received:
+            conn.execute("""
+                UPDATE shipments SET received_at=datetime('now')
+                WHERE id=? AND status='shipped' AND received_at IS NULL
+            """, (shipment_id,))
+        else:
+            conn.execute("UPDATE shipments SET received_at=NULL WHERE id=? AND status='shipped'",
+                         (shipment_id,))
     conn.close()
 
 

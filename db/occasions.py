@@ -241,6 +241,9 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
     • what an ASIN sells beyond its reported units comes off its drafts (they
       must have arrived), never below 0.
 
+    "drafts" here = the shipments not in the reports yet that the Cash forecast
+    counts: drafts and shipments on the way (basis["incoming_units_by_asin"]).
+
     Pace = units ordered per day (any status but Cancelled), all channels: each
     counted marketplace over the `lookback_days` full days before the day its
     orders are imported to (so one late file only stales its own share), other
@@ -300,7 +303,7 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
             conn.close()
 
     onhand, drafts = {}, {}
-    units, drafted = basis["units_by_asin"], basis["draft_units_by_asin"]
+    units, drafted = basis["units_by_asin"], basis["incoming_units_by_asin"]
     for asin in set(units) | set(drafted):
         r, d, o = units.get(asin, 0), drafted.get(asin, 0), out.get(asin, 0)
         onhand[asin] = int(round(max(0.0, r - o)))

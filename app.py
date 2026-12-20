@@ -80,7 +80,7 @@ from db.productions import (
 )
 from db.shipments import (
     get_shipments, get_shipment, save_shipment, delete_shipment, mark_shipped,
-    get_shipment_lines, save_shipment_lines,
+    mark_received, get_shipment_lines, save_shipment_lines,
     get_stock_to_be_shipped, get_next_shipment_name,
     get_available_per_sku_excluding, get_packing_list,
     get_overview_shipment_data,
@@ -1363,9 +1363,11 @@ if _page == "occasions":
             + ("Sales on " + ", ".join(_OC_MKT.get(_m, _m) for _m in _oc_now["left_out"])
                + " are not taken off: the FBA report they sell from is not counted. "
                if _oc_now["left_out"] else "")
-            + ("**Drafts** = draft shipments; they count toward cover, but have no arrival "
+            + ("**Incoming** = draft shipments and shipments on the way (marked shipped, not "
+               "in the destination's report yet); they count toward cover, but have no arrival "
                "date — 🚚 marks products whose stock on hand runs out before the occasion "
-               "unless the drafts land by 'Drafts needed by'. " if _oc_has_drafts else "")
+               "unless the incoming stock lands by 'Incoming needed by'. "
+               if _oc_has_drafts else "")
             + (f"Canada rows that repeat US stock (Remote Fulfillment, "
                f"{_oc_basis['narf']['units']:,} units) are counted once. "
                if _oc_basis["narf"]["units"] else "")
@@ -1403,7 +1405,8 @@ if _page == "occasions":
             st.info(
                 f"📦 The inventory reports are from {_oc_d(_oc_basis['snapshot_date'])}, "
                 f"{_oc_age} days ago. Sales since then are taken off, but goods shipped or "
-                "received since then are not added (draft shipments aside). Upload fresh "
+                "received since then are not added (draft and on-the-way shipments aside). "
+                "Upload fresh "
                 f"reports in {_nav_where('stock-upload')}."
             )
         # Orders more than two days behind: the days since are estimated, and
@@ -1435,21 +1438,26 @@ if _page == "occasions":
                 f"{_oc_lbl(_pg['to'])} in between is counted twice or not at all. Upload "
                 f"both on the same day."
             )
-        for _dr in _oc_basis["drafts"]:
+        for _dr in _oc_basis["incoming"]:
+            _dkind = "Draft shipment" if _dr["kind"] == "draft" else "Shipment on the way"
             if _dr["status"] == "partial":
                 st.warning(
-                    f"🚚 Draft shipment **{_dr['name']}** counts in full, but "
-                    f"{_dr['matched_pct']:.0f}% of its units already show as new inbound in the "
-                    f"reports — if that part was sent, edit the draft down to what is still to "
-                    f"come in {_nav_where('shipments')}.")
+                    f"🚚 {_dkind} **{_dr['name']}** counts in full, but "
+                    f"{_dr['matched_pct']:.0f}% of its units already show as new stock in the "
+                    f"reports — "
+                    + ("if that part was sent, edit the draft down to what is still to come"
+                       if _dr["kind"] == "draft" else "if it is in, mark it received")
+                    + f" in {_nav_where('shipments')}.")
             elif _dr["status"] == "unclear":
                 st.warning(
-                    f"🚚 Draft shipment **{_dr['name']}** counts in full, but the "
+                    f"🚚 {_dkind} **{_dr['name']}** counts in full, but the "
                     f"{_oc_lbl(_dr['seen'][0])} report of {_oc_d(_dr['seen'][1])} lists inbound "
                     f"of these products covering {min(_dr['matched_pct'], 100):.0f}% of it; that "
-                    f"can be an earlier shipment — if this one was sent, mark it shipped in "
-                    f"{_nav_where('shipments')}.")
-            elif _dr["status"] == "arrived":
+                    f"can be an earlier shipment — "
+                    + ("if this one was sent, mark it shipped" if _dr["kind"] == "draft"
+                       else "if this one is in, mark it received")
+                    + f" in {_nav_where('shipments')}.")
+            elif _dr["status"] == "arrived" and _dr["kind"] == "draft":
                 st.warning(
                     f"🚚 Draft shipment **{_dr['name']}** already showed as inbound in the "
                     f"{_oc_lbl(_dr['seen'][0])} report of {_oc_d(_dr['seen'][1])}, so the reports "
@@ -1482,7 +1490,7 @@ if _page == "occasions":
                     f"({o['days_to_order']}d) &nbsp;·&nbsp; "
                     f"Of {len(o['items'])} products tied to this occasion: "
                     f"<span style='color:#cf222e;'>{o['n_short']} will run short</span>"
-                    + (f", {o['n_unless_drafts']} more unless drafts land in time"
+                    + (f", {o['n_unless_drafts']} more unless incoming stock lands in time"
                        if o["n_unless_drafts"] else "")
                     + "</span></div>",
                     unsafe_allow_html=True,
@@ -1543,11 +1551,11 @@ if _page == "occasions":
                         "Product":   it["name"][:42] if it["name"] else it["asin"],
                         "ASIN":      it["asin"],
                         "On hand":   it["onhand"],
-                        **({"Drafts": it["drafts"]} if _oc_has_drafts else {}),
+                        **({"Incoming": it["drafts"]} if _oc_has_drafts else {}),
                         "Sales/day": it["daily"],
                         "Days cover": it["cover_days"],
                         "Runs out":  it["stockout_date"] or "—",
-                        **({"Drafts needed by": it["drafts_needed_by"] or "—"}
+                        **({"Incoming needed by": it["drafts_needed_by"] or "—"}
                            if _oc_has_drafts else {}),
                         **({"Lost last year": _ly.get(it["asin"])} if _oc_ly_on else {}),
                     })
@@ -1556,7 +1564,7 @@ if _page == "occasions":
                     column_config={
                         "":           st.column_config.TextColumn(width=36),
                         "On hand":    st.column_config.NumberColumn(format="%d"),
-                        "Drafts":     st.column_config.NumberColumn(format="%d"),
+                        "Incoming":   st.column_config.NumberColumn(format="%d"),
                         "Sales/day":  st.column_config.NumberColumn(format="%.2f"),
                         "Days cover": st.column_config.NumberColumn(format="%d"),
                         "Lost last year": st.column_config.NumberColumn(
@@ -1571,9 +1579,9 @@ if _page == "occasions":
                 )
                 st.caption(
                     f"🔴 = out now, or projected to sell out before {o['date']} at current pace"
-                    + (" (drafts included)" if _oc_has_drafts else "")
-                    + (f"; 🚚 = sells out before {o['date']} unless the draft shipments land by "
-                       f"'Drafts needed by'" if o["n_unless_drafts"] else "")
+                    + (" (incoming included)" if _oc_has_drafts else "")
+                    + (f"; 🚚 = sells out before {o['date']} unless the incoming stock lands by "
+                       f"'Incoming needed by'" if o["n_unless_drafts"] else "")
                     + (". Products with nothing on hand show no cover: their recent Sales/day "
                        "reflects the stockout"
                        if any(it["onhand"] == 0 and it["drafts"] for it in o["items"]) else "")
@@ -1581,7 +1589,7 @@ if _page == "occasions":
                        f"reorder placed now lands around "
                        f"{(date.today() + timedelta(days=int(_oc_lead))).isoformat()}, after the "
                        f"occasion — only "
-                       + ("stock on hand, drafts or faster freight" if _oc_has_drafts
+                       + ("stock on hand, incoming shipments or faster freight" if _oc_has_drafts
                           else "stock on hand or faster freight") + " can cover it."
                        if o["order_status"] == "overdue" else
                        f". Reorder by **{o['order_by']}** (lead {int(_oc_lead)}d) to land in time.")
@@ -3743,20 +3751,26 @@ div:has(#ship-list-nav-marker) ~ div button {
             st.rerun()
 
         _draft_ships    = [_s for _s in _all_shipments if _s["status"] != "shipped"]
-        _shipped_ships  = [_s for _s in _all_shipments if _s["status"] == "shipped"]
+        _onway_ships    = [_s for _s in _all_shipments
+                           if _s["status"] == "shipped" and not _s.get("received_at")]
+        _recv_ships     = [_s for _s in _all_shipments
+                           if _s["status"] == "shipped" and _s.get("received_at")]
 
         for _s in _draft_ships:
             if st.button(f"🟡 {_s['name']}", key=f"ship_sel_{_s['id']}", use_container_width=True):
                 st.session_state["ship_sel_id"] = _s["id"]
                 st.rerun()
 
-        if _shipped_ships:
-            st.divider()
-            st.caption("Shipped")
-            for _s in _shipped_ships:
-                if st.button(f"🟢 {_s['name']}", key=f"ship_sel_{_s['id']}", use_container_width=True):
-                    st.session_state["ship_sel_id"] = _s["id"]
-                    st.rerun()
+        for _cap_txt, _icon, _group in (("On the way", "🚢", _onway_ships),
+                                        ("Received", "🟢", _recv_ships)):
+            if _group:
+                st.divider()
+                st.caption(_cap_txt)
+                for _s in _group:
+                    if st.button(f"{_icon} {_s['name']}", key=f"ship_sel_{_s['id']}",
+                                 use_container_width=True):
+                        st.session_state["ship_sel_id"] = _s["id"]
+                        st.rerun()
 
     _sel_ship_id = st.session_state.get("ship_sel_id")
     _sel_ship    = get_shipment(_sel_ship_id) if _sel_ship_id else None
@@ -4312,7 +4326,8 @@ div:has(#ship-list-nav-marker) ~ div button {
                         st.rerun()
 
                 if st.session_state.get(f"ship_confirm_{_ctx}"):
-                    st.warning("Mark as **Shipped**? This cannot be undone.")
+                    st.warning("Mark as **Shipped**? This cannot be undone. It then counts as "
+                               "on the way (🚢) until you mark it received.")
                     _mc1, _mc2, _ = st.columns([2, 2, 6])
                     with _mc1:
                         if st.button("Yes, ship it", type="primary", key=f"ship_yes_{_ctx}"):
@@ -4345,6 +4360,26 @@ div:has(#ship-list-nav-marker) ~ div button {
                         if st.button("Cancel", key=f"ship_del_no_{_ctx}"):
                             st.session_state.pop(f"ship_del_confirm_{_ctx}", None)
                             st.rerun()
+            else:
+                # Shipped: on the way until marked received. Until then the Cash
+                # forecast adds it to the stock value, unless its goods already
+                # show in the destination's inventory report.
+                if sel_ship.get("received_at"):
+                    st.success(f"🟢 Received (marked {sel_ship['received_at'][:10]}). The "
+                               f"inventory reports hold its goods.")
+                    if st.button("↩️ Not received yet", key=f"ship_unrecv_{_ctx}"):
+                        mark_received(_sid, False)
+                        st.rerun()
+                else:
+                    _shipped_on = (sel_ship.get("updated_at") or "")[:10]
+                    st.info(
+                        f"🚢 On the way" + (f" since {_shipped_on}" if _shipped_on else "")
+                        + ". Until its goods show in the destination's inventory report, the Cash "
+                        "forecast adds it to the stock value. Once it is in, upload that report "
+                        "and mark it received.")
+                    if st.button("📥 Mark as received", type="primary", key=f"ship_recv_{_ctx}"):
+                        mark_received(_sid)
+                        st.rerun()
 
     with _ship_col_form:
         _ship_form(_sel_ship, _all_skus)
@@ -9190,7 +9225,7 @@ if _page == "cash-forecast":
         build_forecast, _CATEGORIES, MONTHS as CF_MONTHS, COMPANY_LABELS,
         get_setting, set_setting,
         get_inventory_value_forecast, get_inventory_value_basis,
-        get_measured_cogs_pct, adopt_measured_cogs_pct,
+        get_measured_cogs_pct, adopt_measured_cogs_pct, _ON_THE_WAY_DAYS,
     )
     import sqlite3 as _cf_sqlite
 
@@ -9355,7 +9390,7 @@ if _page == "cash-forecast":
             _cogs_by_ym = {r["ym"]: r["cogs"] for r in _inv_forecast}
             _has_inv    = bool(_inv_forecast)
             _onhand_inv = _inv_basis["onhand_value"] if _has_inv else 0.0
-            _draft_inv  = _inv_basis["draft_value"] if _has_inv else 0.0
+            _draft_inv  = _inv_basis["incoming_value"] if _has_inv else 0.0
             _current_inv = _onhand_inv + _draft_inv
 
             # ── Build cash-flow statement table ───────────────────────────
@@ -9618,6 +9653,17 @@ if _page == "cash-forecast":
                 # Shown parts add up to the shown total (rounded once).
                 _start_r = round(_f0["start_value"])
                 _onhand_r = round(_onhand_inv)
+                # Drafts + on the way, split so the shown parts add up (one
+                # part takes the rounding).
+                _inc_r = _start_r - _onhand_r
+                _has_dr, _has_tr = (bool(_inv_basis["draft_value"]),
+                                    bool(_inv_basis["transit_value"]))
+                _draft_r = (round(_inv_basis["draft_value"]) if _has_tr else _inc_r) if _has_dr else 0
+                _transit_r = _inc_r - _draft_r if _has_tr else 0
+                _incoming_parts = (
+                    ([f"${_draft_r:,} in draft shipments"] if _has_dr else [])
+                    + ([f"${_transit_r:,} in shipments on the way (marked shipped, not in the "
+                        f"destination's report yet)"] if _has_tr else []))
                 _manual_locs = [_l for _l in _inv_basis["location_dates"]
                                 if _INV_LOCS.get(_l, {}).get("type") in ("Production", "Warehouse")]
                 _other_dates = ", ".join(
@@ -9629,8 +9675,9 @@ if _page == "cash-forecast":
                     f"{_inv_d(_snap)}" + (f" ({_other_dates})" if _other_dates else "")
                     + (" and manual entries (" + ", ".join(_inv_lbl(_l) for _l in _manual_locs) + ")"
                        if _manual_locs else "")
-                    + f" — available + inbound + reserved — + ${_start_r - _onhand_r:,} in draft "
-                    f"shipments = **${_start_r:,}**.")
+                    + " — available + inbound + reserved —"
+                    + "".join(f" + {_p}" for _p in _incoming_parts)
+                    + f" = **${_start_r:,}**.")
                 for _pa in _inv_basis.get("pairs_aligned", []):
                     _cap.append(
                         f"{_inv_lbl(_pa['location'])} is read at its {_inv_d(_pa['date'])} report "
@@ -9686,8 +9733,10 @@ if _page == "cash-forecast":
                     _cap.append(
                         f"Not counted: {_n(_narf['units'], 'unit')} (${_narf['value']:,.0f}) in the "
                         f"FBA CA report that repeat US stock — Remote Fulfillment, the same units.")
-                _counted_drafts = [_dr for _dr in _inv_basis["drafts"]
-                                   if _dr["status"] != "arrived" and _dr["value"]]
+                _today_inv = _inv_dt.date.today()
+                _counted_drafts = [_dr for _dr in _inv_basis["incoming"]
+                                   if _dr["kind"] == "draft" and _dr["status"] != "arrived"
+                                   and _dr["value"]]
                 if _counted_drafts:
                     _cap.append(
                         ("Draft shipment counted" if len(_counted_drafts) == 1
@@ -9708,10 +9757,49 @@ if _page == "cash-forecast":
                             f"• {_dr['name']} ${_dr['value']:,.0f}"
                             + (f", created {_inv_d(_dr['created'])}" if _dr["created"] else "")
                             + _note)
+                # On the way: counted until the destination's report shows the
+                # goods (then held by it) or the shipment is marked received.
+                _on_way = [_dr for _dr in _inv_basis["incoming"]
+                           if _dr["kind"] == "in_transit" and _dr["value"]]
+                _long_way = []
+                if _on_way:
+                    _cap.append(
+                        "Shipments on the way — counted until their goods show in the "
+                        "destination's report, or until marked received in Supply › Shipments:")
+                    for _dr in _on_way:
+                        _days = ((_today_inv - _inv_dt.date.fromisoformat(_dr["shipped"])).days
+                                 if _dr["shipped"] else None)
+                        _since = (f", shipped {_inv_d(_dr['shipped'])}" if _dr["shipped"] else "")
+                        if _dr["status"] == "arrived":
+                            _seen_loc, _seen_day = _dr["seen"]
+                            _cap.append(
+                                f"• {_dr['name']} ${_dr['value']:,.0f}{_since} — already in the "
+                                f"{_inv_lbl(_seen_loc)} report of {_inv_d(_seen_day)}, so that "
+                                f"report holds it: not added again")
+                            continue
+                        _note = ""
+                        if _dr["status"] == "partial":
+                            _note = (f" ({_dr['matched_pct']:.0f}% of its units already show as "
+                                     f"new stock in the reports)")
+                        elif _dr["status"] == "unclear":
+                            _note = (f" (the {_inv_lbl(_dr['seen'][0])} report of "
+                                     f"{_inv_d(_dr['seen'][1])} lists inbound of these products "
+                                     f"covering {min(_dr['matched_pct'], 100):.0f}% of it; that can "
+                                     f"be an earlier shipment — if this one is in, mark it received)")
+                        _cap.append(f"• {_dr['name']} ${_dr['value']:,.0f}{_since}{_note}")
+                        if _days is not None and _days > _ON_THE_WAY_DAYS:
+                            _long_way.append((_dr, _days))
                 st.caption("  \n".join(_cap))
 
-                for _dr in _inv_basis["drafts"]:
-                    if _dr["status"] == "arrived":
+                for _dr, _days in _long_way:
+                    st.warning(
+                        f"🚢 **{_dr['name']}** (${_dr['value']:,.0f}) has been on the way since "
+                        f"{_inv_d(_dr['shipped'])} ({_days} days) and still counts on top of the "
+                        f"inventory reports. If it was received, mark it received in "
+                        f"{_nav_where('shipments')} — the reports hold it from then on."
+                    )
+                for _dr in _inv_basis["incoming"]:
+                    if _dr["kind"] == "draft" and _dr["status"] == "arrived":
                         _seen_loc, _seen_day = _dr["seen"]
                         st.warning(
                             f"🚚 Draft shipment **{_dr['name']}** ({_n(_dr['units'], 'unit')}, "
@@ -9762,7 +9850,7 @@ if _page == "cash-forecast":
                         + ("Sales since then are taken off, but goods shipped or received since "
                            "then are not added" if _f0["starts"] else
                            "Goods shipped or received since then are not added")
-                        + " (draft shipments aside). Upload fresh reports."
+                        + " (draft and on-the-way shipments aside). Upload fresh reports."
                     )
                 _zero_months = [r["label"] for r in _inv_forecast if r["inventory_value"] <= 0]
                 if _zero_months:
