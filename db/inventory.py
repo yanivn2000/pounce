@@ -520,14 +520,30 @@ def save_sku_mapping(sku: str, asin: str, title: str = ""):
 
 def get_latest_inventory() -> pd.DataFrame:
     """
-    Return one row per (asin, location) using the most recent snapshot_date.
+    Return the current rows: each report location (FBA, AWD, 3PL) at its latest
+    report — an ASIN that report doesn't list holds nothing there now, so an
+    older row of it is not used — and each manual location (MANUAL_LOCATIONS)
+    at each ASIN's latest entry (they are entered ASIN by ASIN).
     Columns: asin, location, units_available, units_inbound, units_reserved, snapshot_date, title, sku,
              units_researching, units_unsellable (FBA only; 0 for reports imported before
              they were stored — see _detail_snapshot_keys; NULL when the report had
              no such column)
     """
+    manual = ",".join(f"'{m}'" for m in MANUAL_LOCATIONS)
     conn = get_conn()
-    df = pd.read_sql_query("""
+    df = pd.read_sql_query(f"""
+        SELECT s.asin, s.location, s.units_available, s.units_inbound,
+               s.units_reserved, s.snapshot_date, s.title, s.sku,
+               s.units_researching, s.units_unsellable
+        FROM inventory_snapshots s
+        INNER JOIN (
+            SELECT location, MAX(snapshot_date) AS max_date
+            FROM inventory_snapshots
+            WHERE location NOT IN ({manual})
+            GROUP BY location
+        ) latest ON s.location = latest.location
+                AND s.snapshot_date = latest.max_date
+        UNION ALL
         SELECT s.asin, s.location, s.units_available, s.units_inbound,
                s.units_reserved, s.snapshot_date, s.title, s.sku,
                s.units_researching, s.units_unsellable
@@ -535,10 +551,11 @@ def get_latest_inventory() -> pd.DataFrame:
         INNER JOIN (
             SELECT asin, location, MAX(snapshot_date) AS max_date
             FROM inventory_snapshots
+            WHERE location IN ({manual})
             GROUP BY asin, location
         ) latest ON s.asin = latest.asin
-                       AND s.location = latest.location
-                       AND s.snapshot_date = latest.max_date
+                AND s.location = latest.location
+                AND s.snapshot_date = latest.max_date
     """, conn)
     conn.close()
     return df
@@ -554,6 +571,27 @@ def get_inventory_overview(cost_map: dict, avg_daily_sales: dict) -> pd.DataFram
     inv = get_latest_inventory()
     if inv.empty:
         return pd.DataFrame()
+
+    # Remote Fulfillment: FBA CA rows that repeat the FBA US stock are the US
+    # units (the Cash forecast's rule, cashflow_module.ca_mirror_asins). Left
+    # out of FBA CA, Total and Value $ — they count once, under FBA US — and
+    # kept in narf_ca (units shown) for the page to say so.
+    is_ca = inv["location"] == "FBA_CA"
+    narf_by_asin: dict = {}
+    if is_ca.any():
+        from db.cashflow_module import ca_mirror_asins
+        conn_m = get_conn()
+        try:
+            mirrors = {(a, d) for d in inv.loc[is_ca, "snapshot_date"].unique()
+                       for a in ca_mirror_asins(conn_m, d)}
+        finally:
+            conn_m.close()
+        is_m = is_ca & pd.Series([(str(a).upper(), d) in mirrors
+                                  for a, d in zip(inv["asin"], inv["snapshot_date"])],
+                                 index=inv.index)
+        for a, av in zip(inv.loc[is_m, "asin"], inv.loc[is_m, "units_available"]):
+            narf_by_asin[a] = narf_by_asin.get(a, 0) + int(av or 0)
+        inv = inv[~is_m]
 
     # Pivot: one row per ASIN, one column per location
     pivot = inv.pivot_table(
@@ -604,6 +642,8 @@ def get_inventory_overview(cost_map: dict, avg_daily_sales: dict) -> pd.DataFram
 
     snap_titles = (inv[inv["title"].notna() & (inv["title"] != "")]
                    .groupby("asin")["title"].first())
+    pivot["narf_ca"] = pivot["asin"].map(narf_by_asin).fillna(0).astype(int)
+
     pivot["title"] = pivot["asin"].apply(
         lambda a: pc_titles.get(str(a).strip().upper())
                   or snap_titles.get(a, "")
@@ -626,6 +666,9 @@ def get_inventory_overview(cost_map: dict, avg_daily_sales: dict) -> pd.DataFram
             velocity = avg_daily_sales.get((row["asin"], m), 0)
             if not velocity or velocity <= 0:
                 return None
+            if fl == "FBA_CA" and row["asin"] in narf_by_asin:
+                return None                 # Canada sells it from US stock
+
             # count FBA live + inbound for that market + relevant AWD
             avail_for_mkt = row.get(fl, 0)
             ib_fba = pivot_ib.set_index("asin").loc[row["asin"], fl] if row["asin"] in pivot_ib.set_index("asin").index else 0

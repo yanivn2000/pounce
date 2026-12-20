@@ -1851,6 +1851,18 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                     pass
                 return [""] * len(row)
 
+            # Remote Fulfillment: Canada rows that repeat US stock are left out
+            # of FBA CA (get_inventory_overview) — say so where FBA CA shows.
+            _narf_n = int((_overview.get("narf_ca", pd.Series(dtype=int)) > 0).sum())
+            if _narf_n and LOCATIONS["FBA_CA"]["label"] in _active_cols:
+                _narf_u = int(_overview["narf_ca"].sum())
+                st.caption(
+                    f"🔁 FBA CA: {_narf_n:,} product{'s' if _narf_n != 1 else ''} "
+                    f"({_narf_u:,} units) repeat{'' if _narf_n != 1 else 's'} the FBA US stock in "
+                    f"the Canada report — Remote Fulfillment, Canada sells "
+                    f"{'them' if _narf_n != 1 else 'it'} from US stock. Those are the US units, so "
+                    f"they show 0 under FBA CA and count once, under FBA US, in Total and Value $.")
+
             # Units Amazon is searching for, worth a case if they linger
             _research_alerts = [a for a in get_inventory_alerts(_overview)
                                 if a["level"] == "research"]
