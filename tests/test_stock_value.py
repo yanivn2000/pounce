@@ -1,0 +1,111 @@
+"""Tests for what the Cash forecast's stock value counts: FBA 'reserved' left
+out, the parts by location, today's value and the unit cost with freight
+(db/cashflow_module.py, db/occasions.py, db/productions.py).
+
+Run from the repo root:  python3 -m unittest tests.test_stock_value
+
+Synthetic products on a temporary DB (tests.test_shipments_on_the_way.Base);
+the app's own DB file is never opened.
+"""
+import unittest
+from datetime import date, timedelta
+from unittest import mock
+
+from db import occasions as oc                 # noqa: E402
+from db import productions as prod             # noqa: E402
+from tests.test_shipments_on_the_way import Base, COST   # noqa: E402
+from tests.test_remote_fulfillment import Orders, ago    # noqa: E402
+
+
+class Reserved(Base):
+    """FBA reserved is mostly customer orders placed before the report day:
+    sold already, so not stock."""
+
+    def test_reserved_is_left_out(self):
+        self.report("FBA_US", "2031-03-10", {"A1": (100, 10, 20)})
+        self.report("FBA_UK", "2031-03-10", {"A2": (40, 0, 5)})
+        b = self.basis()
+        self.assertEqual(b["units_by_asin"], {"A1": 110, "A2": 40})
+        self.assertEqual(b["onhand_units"], 150)
+        self.assertAlmostEqual(b["onhand_value"], 110 * COST["A1"] + 40 * COST["A2"])
+        self.assertEqual(b["reserved"]["units"], 25)
+        self.assertAlmostEqual(b["reserved"]["value"], 20 * COST["A1"] + 5 * COST["A2"])
+        self.assertEqual(b["by_location_parts"]["FBA_US"],
+                         {"available": 100 * COST["A1"], "inbound": 10 * COST["A1"],
+                          "reserved": 20 * COST["A1"]})
+
+    def test_copies_count_the_same_way(self):
+        self.report("FBA_US", "2031-03-10", {"A1": (100, 10, 20)})
+        self.report("FBA_CA", "2031-03-10", {"A1": (100, 10, 20)})     # a copy
+        b = self.basis()
+        self.assertEqual(b["narf"]["units"], 110)
+        self.assertEqual(b["reserved"]["units"], 20)                   # not the copy's
+
+    def test_stale_reports_count_the_same_way(self):
+        self.report("FBA_US", "2031-03-10", {"A1": (100, 0, 0)})
+        self.report("AWD_US", "2031-03-10", {"A1": (50, 0, 0)})
+        self.report("FBA_UK", "2031-01-10", {"A2": (40, 2, 9)})         # stale
+        b = self.basis()
+        self.assertEqual([(s["location"], s["units"]) for s in b["stale"]], [("FBA_UK", 42)])
+        self.assertAlmostEqual(b["stale"][0]["value"], 42 * COST["A2"])
+        self.assertEqual(b["reserved"]["units"], 0)
+
+
+class ValueNow(Orders):
+    """Today's value: the start less what was ordered since, at unit cost."""
+
+    def test_now_takes_off_what_sold(self):
+        for loc, rows in (("FBA_US", {"A1": (100, 0, 7)}), ("AWD_US", {"A1": (50, 0, 0)}),
+                          ("FBA_UK", {"A2": (40, 0, 0)}), ("FBA_CA", {"A2": (30, 0, 0)})):
+            self.report(loc, ago(5), rows)
+        self.shipment("UK one", "UK", ago(20), {"S2": 2}, status="shipped", shipped=ago(6))
+        self.order(ago(4), "A1", "amazon.com", 12)
+        self.order(ago(3), "A2", "amazon.co.uk", 5)
+        self.order(ago(1), "A2", "amazon.co.uk", 1)            # imported-to day: partial
+        b = self.basis()
+        v = oc.stock_value_now(b, self.conn)
+        on, inc = v["now"]["onhand"], v["now"]["drafts"]
+        self.assertEqual(on["A1"], 150 - 12)
+        self.assertEqual(inc["A2"], 20)
+        self.assertAlmostEqual(v["onhand"], on["A1"] * COST["A1"] + on["A2"] * COST["A2"])
+        self.assertAlmostEqual(v["incoming"], 20 * COST["A2"])
+        self.assertAlmostEqual(v["value"], v["onhand"] + v["incoming"])
+        self.assertLess(v["value"], b["onhand_value"] + b["incoming_value"])
+
+
+class FreightInCost(unittest.TestCase):
+    """Shipping/customs set in product_costs add to the product cost; with no
+    product cost there, to the BOM / Sellerboard cost — never freight alone."""
+
+    def cost_map(self, costs, bom):
+        with mock.patch.object(prod, "get_asin_cost_map", return_value=bom), \
+                mock.patch("products.get_cost_map_db", return_value=costs), \
+                mock.patch.object(prod, "get_conn", side_effect=RuntimeError("no db")):
+            fn = getattr(prod._unified_unit_cost_map_cached, "__wrapped__",
+                         prod._unified_unit_cost_map_cached)
+            return fn(("t",))
+
+    def entry(self, pc=0.0, sc=0.0, cc=0.0):
+        return {"product_cost": pc, "shipping_cost": sc, "customs_cost": cc,
+                "landed_cost": pc + sc + cc}
+
+    def test_freight_adds_to_the_bom(self):
+        m = self.cost_map({"A1": self.entry(sc=0.5, cc=0.25)}, {"A1": 2.0})
+        self.assertAlmostEqual(m["A1"], 2.75)
+
+    def test_product_cost_replaces_the_bom(self):
+        m = self.cost_map({"A1": self.entry(pc=3.0, sc=0.5)}, {"A1": 2.0})
+        self.assertAlmostEqual(m["A1"], 3.5)
+
+    def test_freight_alone_is_not_a_cost(self):
+        m = self.cost_map({"A9": self.entry(sc=0.5)}, {"A1": 2.0})
+        self.assertNotIn("A9", m)
+        self.assertAlmostEqual(m["A1"], 2.0)
+
+    def test_nothing_set_keeps_the_bom(self):
+        m = self.cost_map({"A1": self.entry()}, {"A1": 2.0})
+        self.assertAlmostEqual(m["A1"], 2.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

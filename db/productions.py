@@ -508,7 +508,9 @@ def _unified_unit_cost_map_cached(fp: tuple) -> dict[str, float]:
          so an ASIN with no BOM is still valued and never silently dropped.
       2. BOM cost (manufacturer + service) from ``get_asin_cost_map()`` — the
          user's own maintained production cost (the Packing List Prod/Svc price).
-      3. ``product_costs.landed_cost`` — explicit landed-cost override, wins.
+      3. ``product_costs`` — a product cost set there replaces the above; its
+         shipping + customs are added (to the BOM / Sellerboard cost when it
+         sets no product cost: freight alone is never the unit cost).
     """
     m: dict[str, float] = {}
 
@@ -531,9 +533,13 @@ def _unified_unit_cost_map_cached(fp: tuple) -> dict[str, float]:
     try:
         from products import get_cost_map_db
         for asin, entry in get_cost_map_db().items():
-            landed = entry.get("landed_cost")
-            if landed:
-                m[str(asin).upper()] = float(landed)
+            a = str(asin).upper()
+            pc = float(entry.get("product_cost") or 0)
+            extra = float(entry.get("shipping_cost") or 0) + float(entry.get("customs_cost") or 0)
+            if pc:
+                m[a] = pc + extra
+            elif extra and m.get(a):
+                m[a] += extra
     except Exception:
         pass
 

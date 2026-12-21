@@ -1115,8 +1115,12 @@ def _month_last_day(y: int, m: int) -> str:
 def get_inventory_value_basis(conn) -> dict:
     """What the Cash Forecast's stock value starts from.
 
-    On hand: available + inbound + reserved, each location at its own latest
-    report (manual locations: each ASIN's latest entry). snapshot_date is the
+    On hand: available + inbound, each location at its own latest report
+    (manual locations: each ASIN's latest entry). FBA 'reserved' is left out
+    (out['reserved']): it is mostly customer orders placed before the report
+    day and not shipped yet — units already sold, while the sales taken off
+    start on the report day. by_location_parts: {loc: {available, inbound,
+    reserved}} at unit cost (counted rows). snapshot_date is the
     reference date (see _REPORT_LOCATIONS); location_dates the date each counted
     location is read at. A location — or a manual ASIN — more than
     _SAME_ROUND_DAYS older than the reference goes to 'stale', not counted.
@@ -1143,6 +1147,7 @@ def get_inventory_value_basis(conn) -> dict:
            "narf": {"asins": [], "units": 0, "value": 0.0},
            "stale": [], "incoming": [], "incoming_value": 0.0, "incoming_units_by_asin": {},
            "draft_value": 0.0, "transit_value": 0.0,
+           "reserved": {"units": 0, "value": 0.0}, "by_location_parts": {},
            "pairs_aligned": [], "pair_gaps": [], "freight_in_cost": False,
            "ca_without_us": ca_report_without_us(conn)}
 
@@ -1201,22 +1206,28 @@ def get_inventory_value_basis(conn) -> dict:
             out["pair_gaps"].append({"from": up, "from_date": counted[up]["date"],
                                      "to": down, "to_date": counted[down]["date"]})
 
+    def held(v) -> float:
+        """Units a row counts as stock: available + inbound (not reserved)."""
+        return v[0] + v[1]
+
     for loc, b in stale.items():
         skip = mirrors_for(b["date"]) if loc == "FBA_CA" else set()
-        units = sum(sum(v) for a, v in b["rows"].items() if a not in skip)
+        units = sum(held(v) for a, v in b["rows"].items() if a not in skip)
         if units > 0:
             out["stale"].append({
                 "location": loc, "date": b["date"], "units": int(units),
-                "products": sum(1 for a, v in b["rows"].items() if a not in skip and sum(v) > 0),
+                "products": sum(1 for a, v in b["rows"].items() if a not in skip and held(v) > 0),
                 "manual": loc in _MANUAL_LOCATIONS,
-                "value": sum(sum(v) * uc(a) for a, v in b["rows"].items() if a not in skip)})
+                "value": sum(held(v) * uc(a) for a, v in b["rows"].items() if a not in skip)})
     out["stale"].sort(key=lambda s: s["location"])
 
     for loc, b in counted.items():
         out["location_dates"][loc] = b["date"]
         skip = mirrors_for(b["date"]) if loc == "FBA_CA" else set()
+        parts = out["by_location_parts"].setdefault(
+            loc, {"available": 0.0, "inbound": 0.0, "reserved": 0.0})
         for a, v in b["rows"].items():
-            units = sum(v)
+            units = held(v)
             if a in skip:
                 out["narf"]["asins"].append(a)
                 out["narf"]["units"] += int(units)
@@ -1226,6 +1237,10 @@ def get_inventory_value_basis(conn) -> dict:
             out["onhand_units"] += int(units)
             out["units_by_asin"][a] = out["units_by_asin"].get(a, 0) + units
             out["by_location"][loc] = out["by_location"].get(loc, 0.0) + units * uc(a)
+            for k, u in zip(("available", "inbound", "reserved"), v):
+                parts[k] += u * uc(a)
+            out["reserved"]["units"] += int(v[2])
+            out["reserved"]["value"] += v[2] * uc(a)
     out["narf"]["asins"].sort()
     # FBA CA left out: a copy of its (older) report that a shipment to Canada
     # may have given stock of its own since sells that stock, not US stock.

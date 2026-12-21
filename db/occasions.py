@@ -333,6 +333,23 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
     }
 
 
+def stock_value_now(basis: dict, conn=None, lookback_days: int = 30) -> dict:
+    """The Cash forecast's stock value brought up to today the way stock_now
+    brings the units (what sold since each report's day; the days not imported
+    yet at the recent pace), at the same unit cost: {value, onhand, incoming,
+    now} — now = the stock_now result, for its notes."""
+    from db.productions import get_unified_unit_cost_map
+    now = stock_now(basis, lookback_days, conn=conn)
+    cost = get_unified_unit_cost_map()
+
+    def uc(a) -> float:
+        return float(cost.get(str(a).upper(), 0) or 0)
+
+    onhand = sum(u * uc(a) for a, u in now["onhand"].items())
+    incoming = sum(u * uc(a) for a, u in now["drafts"].items())
+    return {"value": onhand + incoming, "onhand": onhand, "incoming": incoming, "now": now}
+
+
 def build_occasion_runway(lead_days: int = 130, horizon_days: int = 210,
                           sales_lookback: int = 30, basis: dict | None = None,
                           now: dict | None = None) -> list[dict]:
