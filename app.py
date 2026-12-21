@@ -966,9 +966,10 @@ if _page == "stock-outs":
                         format="%d", help="At least this many units: the last report less what "
                                           "sold since (stock that arrived since is not known)."),
                     "Cover days":    st.column_config.NumberColumn(
-                        format="%.0f", help="Stock now over the expected sales per day of every "
-                                            "marketplace selling from that stock (US and Canada "
-                                            "share it under Remote Fulfillment)."),
+                        format="%.0f", help="Stock now over the sales per day of every "
+                                            "marketplace selling from that stock: US and Canada "
+                                            "share it under Remote Fulfillment; the UK stock "
+                                            "also serves the EU marketplaces."),
                     "Last report":   st.column_config.TextColumn(width="medium"),
                 })
             st.caption(f"Data to {_so_data_to}. Cause and Min confidence filter the 🔴/🟠 rows "
@@ -979,7 +980,8 @@ if _page == "stock-outs":
             with st.expander(f"Out for months: no loss estimated ({len(_so_long)}) — phase-out?"):
                 st.dataframe(pd.DataFrame([{
                     "Product": str(r.get("name") or r["asin"])[:48], "ASIN": r["asin"],
-                    "Mkt": _SO_MKT.get(r["marketplace"], r["marketplace"]),
+                    "Mkt": _SO_MKT.get(r["marketplace"], r["marketplace"])
+                           + (" · US stock" if r.get("stock_from") == "FBA_US" else ""),
                     "Out since": r.get("since") or "—", "Last sale": r.get("last_sale") or "—",
                     "Last report": _so_report_text(r.get("last_report")),
                 } for r in _so_long]), use_container_width=True, hide_index=True)
@@ -1372,8 +1374,12 @@ if _page == "occasions":
             + ")"
             + (f", less what was ordered from each report's day on "
                f"({_oc_mkts(_oc_now['starts'])}"
+               + (f"; Canada orders of products that repeat US stock from the US report's "
+                  f"day, {_oc_d(_oc_now['ca_from_us'])}"
+                  if _oc_now.get("ca_from_us")
+                  and _oc_now["ca_from_us"] != _oc_now["starts"].get("amazon.ca") else "")
                + (f"; orders imported to "
-                  f"{_oc_mkts(_oc_now['imported_to'], _oc_now['starts'])}"
+                  f"{_oc_mkts({_m: _d for _m, _d in _oc_now['imported_to'].items() if _m in _oc_now['starts']}, _oc_now['starts'])}"
                   if _oc_now["imported_to"] else "; no orders imported")
                + ("; the days after that are estimated at the recent pace"
                   if _oc_now["est_days"] and _oc_now["imported_to"] else "")
@@ -1384,6 +1390,9 @@ if _page == "occasions":
                + (" (except Canada orders of products that repeat US stock — they ship from "
                   "FBA US)" if "amazon.ca" in _oc_now["left_out"] and _oc_now.get("ca_from_us")
                   else "")
+               + (", nor Canada orders of products that repeat US stock (they ship from FBA US)"
+                  if "amazon.com" in _oc_now["left_out"] and _oc_basis.get("ca_copies")
+                  and "amazon.ca" not in _oc_now["left_out"] else "")
                + ". " if _oc_now["left_out"] else "")
             + ("**Incoming** = draft shipments and shipments on the way (marked shipped, not "
                "in the destination's report yet); they count toward cover, but have no arrival "
@@ -1434,7 +1443,10 @@ if _page == "occasions":
         # Orders more than two days behind: the days since are estimated, and
         # that marketplace's share of Sales/day is measured before them
         _oc_lag = sorted(
-            (_m, _oc_now["imported_to"][_m]) for _m in _oc_now["starts"]
+            (_m, _oc_now["imported_to"][_m])
+            for _m in list(_oc_now["starts"])
+            + (["amazon.ca"] if _oc_now.get("ca_from_us") and "amazon.ca" not in _oc_now["starts"]
+               else [])
             if _m in _oc_now["imported_to"]
             and (date.today() - date.fromisoformat(_oc_now["imported_to"][_m])).days > 2)
         if _oc_lag or _oc_now["no_orders"]:
@@ -9774,7 +9786,11 @@ if _page == "cash-forecast":
                         + (" Canada orders of products that repeat US stock in the Canada "
                            "report (Remote Fulfillment) still are: they ship from FBA US."
                            if "amazon.ca" in _f0["left_out"]
-                           and CA_FROM_US in _f0["starts"] else ""))
+                           and CA_FROM_US in _f0["starts"] else "")
+                        + (" Nor are Canada orders of products that repeat US stock in the "
+                           "Canada report (Remote Fulfillment): they ship from FBA US."
+                           if "amazon.com" in _f0["left_out"] and "amazon.ca" not in _f0["left_out"]
+                           and _inv_basis.get("ca_copies") else ""))
                 _cap.append(
                     f"Each later month: minus 🏭 Monthly COGS = gross sales of the same month a "
                     f"year earlier × (1 + growth) × {_cogs_pct}% (two years earlier, grown twice, "

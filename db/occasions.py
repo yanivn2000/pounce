@@ -236,6 +236,9 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
     • each marketplace whose FBA report is counted (US, CA, UK) draws stock
       down from its report's day, that day included, to the day its orders are
       imported to; the days after that, up to today, at its recent pace;
+      Canada orders of products whose Canada row repeats US stock (Remote
+      Fulfillment) ship from FBA US: they go by the FBA US report (counted or
+      not), also when FBA CA is left out (cashflow_module.CA_FROM_US);
     • other marketplaces and channels are not taken off — no counted location
       holds their stock;
     • what an ASIN sells beyond its reported units comes off its drafts (they
@@ -251,7 +254,8 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
 
     Returns {onhand, drafts, daily} by ASIN, plus starts / imported_to /
     est_days (days estimated, by marketplace) / left_out / no_orders (counted
-    marketplaces with no orders imported) for notes.
+    marketplaces with no orders imported) / ca_from_us (the day Canada orders
+    of copies count from, else None) for notes.
     """
     from .cashflow_module import (sales_starts, orders_imported_to, _SOLD_SQL,
                                   copy_sales_from_us, sales_key, sales_market, CA_FROM_US)
@@ -266,7 +270,10 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
         ends_mkt = {m: min(_dt.date.fromisoformat(d[:10]), today) for m, d in imported_to.items()}
         ends = {k: ends_mkt[sales_market(k)] for k in starts if sales_market(k) in ends_mkt}
         # Each window ends before its last imported day (that day may be partial)
-        other_end = max(ends_mkt.values()) if ends_mkt else today
+        # (from the marketplaces with a counted report: amazon.ca imported for
+        # copies alone must not move other channels' window)
+        _counted = [ends_mkt[m] for m in ends_mkt if m in starts]
+        other_end = max(_counted) if _counted else (max(ends_mkt.values()) if ends_mkt else today)
         span = _dt.timedelta(days=lookback_days)
         units_in: dict[str, dict[str, float]] = {}
         for mkt, asin, day, u in conn.execute(
@@ -274,7 +281,7 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
                 f"FROM orders WHERE substr(order_date,1,10) >= ? "
                 f"AND substr(order_date,1,10) < ? AND {_SOLD_SQL} GROUP BY 1, 2, 3",
                 ((min([other_end, *ends_mkt.values()]) - span).isoformat(),
-                 other_end.isoformat())).fetchall():
+                 max([other_end, *ends_mkt.values()]).isoformat())).fetchall():
             end = ends_mkt.get(mkt, other_end)
             if (end - span).isoformat() <= day < end.isoformat():
                 by_mkt = units_in.setdefault(asin, {})

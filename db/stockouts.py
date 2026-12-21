@@ -1161,20 +1161,28 @@ def _recent_expected(E, s, t):
     return np.nanmean(w) if np.isfinite(w).any() else np.nan
 
 
-def _pool_rate(P, E, info, s, t):
-    """Expected sales per day (last 7 days) of every series selling from s's pool
-    on day t — cover days of a shared pool divide by all of them."""
+def _pool_rate(P, E, U, info, s, t):
+    """Sales per day (last 7 days) of everything selling from s's pool on day t —
+    cover days of a shared pool divide by all of it: the expected sales of each
+    series on the pool (another series with no expected: its actual sales, as
+    the pool's own demand does), and for the UK pool the EU marketplaces it
+    serves (UK_POOL_ALSO_SERVES, actual sales)."""
     pool = _pool_on(info, s, t)
     own = _recent_expected(E, s, t)
     if not pool:
         return own
     a = P["series"][s][0]
+    lo = max(0, t - 6)
     tot = 0.0
     for k, (a2, _) in enumerate(P["series"]):
         if a2 == a and (k == s or _pool_on(info, k, t) is pool):
             e = _recent_expected(E, k, t)
+            if not np.isfinite(e) and k != s:
+                e = float(U[k, lo:t + 1].mean())
             if np.isfinite(e):
                 tot += e
+    if pool.get("loc") == "FBA_UK" and a in P.get("EU", {}):
+        tot += float(P["EU"][a][lo:t + 1].mean())
     return tot if tot > 0 else own
 
 
@@ -1217,7 +1225,7 @@ def now_list(P, E, U, cat, info, events):
         if ev is None and c not in ("out", "maybe_out", "low"):
             continue
         lost7 = float(np.nansum(E[s, t - 6:t + 1]) - U[s, t - 6:t + 1].sum())
-        rate = _pool_rate(P, E, info, s, t)
+        rate = _pool_rate(P, E, U, info, s, t)
         rows.append(dict(
             asin=a, name=P["names"].get(a, ""), marketplace=m,
             status=(ev["cause"] if ev else _NOW_STATUS[c]),
@@ -1257,7 +1265,7 @@ def owner_actions(P, E, U, cat, info, note_rows, events):
         c = cat[s, t]
         src = _pool_on(info, s, t)
         lb = src.get("LB", np.full(T, np.nan))[t] if src else np.nan
-        rate = _pool_rate(P, E, info, s, t)
+        rate = _pool_rate(P, E, U, info, s, t)
         row["stock_low_bound"] = None if not np.isfinite(lb) else int(max(lb, 0))
         row["cover_days"] = None if not (np.isfinite(lb) and rate > 0) else round(max(lb, 0) / rate, 1)
         later = [e for e in events if e["asin"] == r["asin"] and e["marketplace"] == r["marketplace"]

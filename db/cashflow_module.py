@@ -774,14 +774,15 @@ CA_FROM_US = "amazon.ca (sold from US stock)"
 def copy_sales_from_us(basis: dict, today) -> tuple:
     """(start day, ASINs) for CA_FROM_US: the copies at the latest Canada report
     (basis['ca_copies']) and the FBA US report's date (never after today) —
-    also when FBA CA itself is left out. (None, set()) when FBA US is not
-    counted or nothing is a copy."""
+    also when FBA CA itself is left out. With FBA US not counted the day is
+    None: those orders ship from stock that isn't counted, so like amazon.com's
+    they are not taken off (sales_key still routes them away from amazon.ca)."""
     from datetime import date
     us = basis["location_dates"].get("FBA_US")
     copies = set(basis.get("ca_copies") or ())
-    if not us or not copies:
+    if not copies:
         return None, set()
-    return min(date.fromisoformat(us), today), copies
+    return (min(date.fromisoformat(us), today) if us else None), copies
 
 
 def sales_key(mkt: str, asin: str, copies: set) -> str:
@@ -941,18 +942,35 @@ def us_ca_daily_sales(rows, days) -> dict:
 
 
 def mirror_sales_rates(conn, days_of: dict) -> dict:
-    """us_ca_daily_sales for the days both FBA US and FBA CA reported."""
+    """us_ca_daily_sales for the days both FBA US and FBA CA reported ({} with
+    no orders table)."""
     import datetime as _dt
+    import sqlite3 as _sq
     days = sorted(set(days_of.get("FBA_CA", [])) & set(days_of.get("FBA_US", [])))
     if not days:
         return {}
     lo = (_dt.date.fromisoformat(days[0]) - _dt.timedelta(days=_MIRROR_RATE_DAYS)).isoformat()
-    rows = conn.execute(
-        f"SELECT substr(order_date, 1, 10), marketplace, UPPER(asin), SUM(COALESCE(quantity, 0)) "
-        f"FROM orders WHERE substr(order_date, 1, 10) >= ? AND substr(order_date, 1, 10) < ? "
-        f"AND {_SOLD_SQL} AND marketplace IN ({','.join('?' * len(_US_CA_MARKETS))}) "
-        f"GROUP BY 1, 2, 3", (lo, days[-1], *_US_CA_MARKETS)).fetchall()
+    try:
+        # plain order_date bounds (index): a time part sorts after its own day
+        rows = conn.execute(
+            f"SELECT substr(order_date, 1, 10), marketplace, UPPER(asin), "
+            f"SUM(COALESCE(quantity, 0)) FROM orders WHERE order_date >= ? AND order_date < ? "
+            f"AND {_SOLD_SQL} AND marketplace IN ({','.join('?' * len(_US_CA_MARKETS))}) "
+            f"GROUP BY 1, 2, 3", (lo, days[-1], *_US_CA_MARKETS)).fetchall()
+    except _sq.OperationalError:
+        return {}
     return us_ca_daily_sales(rows, days)
+
+
+# A copy on a same-day pair may differ by what sold between the two downloads
+# (minutes or hours): this share of a day of its US + Canada sales.
+_MIRROR_GAP_DAYS = 0.5
+
+
+def own_stock_possible(ca_ship: dict, asin: str, since: str, upto: str) -> bool:
+    """A shipment to Canada holding asin (canada_shipments) created by upto and
+    not received before since: it could have brought Canada stock of its own."""
+    return any(c <= upto and (r is None or r > since) for c, r in ca_ship.get(asin, ()))
 
 
 def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS,
@@ -964,9 +982,12 @@ def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS
 
     Judged against the US report of the same day. The two are downloaded
     apart (minutes or hours), so an ASIN that was a mirror on the common day
-    before stays one while its inbound is equal and its total is within one
-    day of its US + Canada sales (rates, mirror_sales_rates) if that is more
-    than 5 units / 2%.
+    before stays one while its inbound is equal and its total is within
+    _MIRROR_GAP_DAYS of a day of its US + Canada sales (rates,
+    mirror_sales_rates) if that is more than 5 units / 2% — unless Canada may
+    have got stock of its own since: a shipment to Canada (ca_ship) not
+    received before that day, or a Canada report in between listing an
+    inbound that is neither day's US inbound.
 
     Without a US report of the same day, by the days both reported around it
     (common days):
@@ -984,62 +1005,91 @@ def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS
       between rounds, so the inbound test alone would count US units twice;
     - on that newest report alone, a row that grew past the Canada row of the
       common day before (by more than 5 units / 2%) with no such shipment is a
-      copy too: Canada's own stock only grows from shipments to Canada (an
-      ASIN that turned into a copy after the last common day);
+      copy too, if the US held stock of it then or in the nearest US report:
+      Canada's own stock only grows from shipments to Canada (an ASIN that
+      turned into a copy after the last common day);
     - plus ASINs that match the nearest US report within near_days (a mirror is
       exact on its own day, so a wider tolerance would take in real Canada
-      stock)."""
+      stock).
+    Common days are worked out oldest first, each from the one before (no
+    recursion)."""
     us_days = days_of.get("FBA_US", [])
-    common = sorted(set(days_of.get("FBA_CA", [])) & set(us_days))
+    ca_days = days_of.get("FBA_CA", [])
+    common = sorted(set(ca_days) & set(us_days))
     cache: dict[str, set] = {}
 
-    def on(x: str) -> set:
-        return mirrors_for(x)
+    def own_inbound_between(a: str, lo: str, hi: str) -> bool:
+        """A Canada-only report strictly between lo and hi lists a's inbound as
+        neither day's US inbound: Canada's own inbound."""
+        us_ib = {every[("FBA_US", d)].get(a, (0, 0, 0))[1] for d in (lo, hi)}
+        return any(lo < x < hi and x not in us_days and a in every[("FBA_CA", x)]
+                   and every[("FBA_CA", x)][a][1] not in us_ib for x in ca_days)
 
-    def own_stock_possible(a: str, since: str, upto: str) -> bool:
-        return any(c <= upto and (r is None or r > since) for c, r in ca_ship.get(a, ()))
+    def common_day(day: str, prev: str | None) -> set:
+        ca_rows, us_rows = every.get(("FBA_CA", day), {}), every[("FBA_US", day)]
+        found = _narf_mirrors(ca_rows, us_rows)
+        if prev is None or rates is None:
+            return found
+        rate = rates.get(day, {})
+        for a in cache[prev] - found:
+            if a not in ca_rows or a not in us_rows:
+                continue
+            ca, us = sum(ca_rows[a]), sum(us_rows[a])
+            if not (ca > 0 and us > 0 and ca_rows[a][1] == us_rows[a][1]
+                    and abs(ca - us) <= max(5, 0.02 * max(ca, us),
+                                            _MIRROR_GAP_DAYS * rate.get(a, 0))):
+                continue
+            if ca_ship is not None and own_stock_possible(ca_ship, a, prev, day):
+                continue
+            if own_inbound_between(a, prev, day):
+                continue
+            found.add(a)
+        return found
+
+    def fill_common(upto: str) -> None:
+        prev = None
+        for x in common:
+            if x > upto:
+                break
+            if x not in cache:
+                cache[x] = common_day(x, prev)
+            prev = x
 
     def mirrors_for(ca_day: str) -> set:
-        if ca_day not in cache:
-            ca_rows = every.get(("FBA_CA", ca_day), {})
-            if ca_day in us_days:
-                us_rows = every[("FBA_US", ca_day)]
-                found = _narf_mirrors(ca_rows, us_rows)
-                prev = [x for x in common if x < ca_day][-1:]
-                if prev and rates is not None:
-                    rate = rates.get(ca_day, {})
-                    for a in mirrors_for(prev[0]) - found:
-                        if a not in ca_rows or a not in us_rows:
-                            continue
-                        ca, us = sum(ca_rows[a]), sum(us_rows[a])
-                        if (ca > 0 and us > 0 and ca_rows[a][1] == us_rows[a][1]
-                                and abs(ca - us) <= max(5, 0.02 * max(ca, us), rate.get(a, 0))):
-                            found.add(a)
-            else:
-                near = sorted((x for x in us_days if _days_apart(x, ca_day) <= near_days),
-                              key=lambda x: (_days_apart(x, ca_day), x))
-                before = [x for x in common if x < ca_day][-1:]
-                after = [x for x in common if x > ca_day][:1]
-                sides = [on(x) for x in before + after]
-                us_ib = [every[("FBA_US", d)] for d in before + after + near[:1]]
-                both = set.intersection(*sides) if len(sides) == 2 else set()
-                either = set().union(*sides)
-                found = {a for a in either if a in ca_rows and (
-                    a in both
-                    or any(r.get(a, (0, 0, 0))[1] == ca_rows[a][1] for r in us_ib)
-                    or (ca_ship is not None and before and not after
-                        and a in sides[0] and not own_stock_possible(a, before[0], ca_day)))}
-                if ca_ship is not None and before and not after:
-                    prev = every[("FBA_CA", before[0])]
-                    for a, row in ca_rows.items():
-                        now_t, was_t = sum(row), sum(prev.get(a, (0, 0, 0)))
-                        if (a not in found and now_t > was_t + max(5, 0.02 * now_t)
-                                and not own_stock_possible(a, before[0], ca_day)):
-                            found.add(a)
-                if near:
-                    found |= _narf_mirrors(ca_rows, every[("FBA_US", near[0])])
-            cache[ca_day] = found
-        return cache[ca_day]
+        if ca_day in cache:
+            return cache[ca_day]
+        if ca_day in us_days:
+            fill_common(ca_day)
+            return cache[ca_day]
+        ca_rows = every.get(("FBA_CA", ca_day), {})
+        near = sorted((x for x in us_days if _days_apart(x, ca_day) <= near_days),
+                      key=lambda x: (_days_apart(x, ca_day), x))
+        before = [x for x in common if x < ca_day][-1:]
+        after = [x for x in common if x > ca_day][:1]
+        if before + after:
+            fill_common((before + after)[-1])
+        sides = [cache[x] for x in before + after]
+        us_ib = [every[("FBA_US", d)] for d in before + after + near[:1]]
+        both = set.intersection(*sides) if len(sides) == 2 else set()
+        either = set().union(*sides)
+        found = {a for a in either if a in ca_rows and (
+            a in both
+            or any(r.get(a, (0, 0, 0))[1] == ca_rows[a][1] for r in us_ib)
+            or (ca_ship is not None and before and not after
+                and a in sides[0] and not own_stock_possible(ca_ship, a, before[0], ca_day)))}
+        if ca_ship is not None and before and not after:
+            prev = every[("FBA_CA", before[0])]
+            us_have = [every[("FBA_US", d)] for d in before + near[:1]]
+            for a, row in ca_rows.items():
+                now_t, was_t = sum(row), sum(prev.get(a, (0, 0, 0)))
+                if (a not in found and now_t > was_t + max(5, 0.02 * now_t)
+                        and any(sum(r.get(a, (0, 0, 0))) > 0 for r in us_have)
+                        and not own_stock_possible(ca_ship, a, before[0], ca_day)):
+                    found.add(a)
+        if near:
+            found |= _narf_mirrors(ca_rows, every[("FBA_US", near[0])])
+        cache[ca_day] = found
+        return found
     return mirrors_for
 
 
@@ -1097,7 +1147,8 @@ def get_inventory_value_basis(conn) -> dict:
            "ca_without_us": ca_report_without_us(conn)}
 
     every, days_of = _report_rows(conn)
-    mirrors_for = _mirror_finder(every, days_of, ca_ship=canada_shipments(conn),
+    ca_ship = canada_shipments(conn)
+    mirrors_for = _mirror_finder(every, days_of, ca_ship=ca_ship,
                                  rates=mirror_sales_rates(conn, days_of))
 
     latest = {loc: days[-1] for loc, days in days_of.items()}
@@ -1176,6 +1227,11 @@ def get_inventory_value_basis(conn) -> dict:
             out["units_by_asin"][a] = out["units_by_asin"].get(a, 0) + units
             out["by_location"][loc] = out["by_location"].get(loc, 0.0) + units * uc(a)
     out["narf"]["asins"].sort()
+    # FBA CA left out: a copy of its (older) report that a shipment to Canada
+    # may have given stock of its own since sells that stock, not US stock.
+    if "FBA_CA" not in counted and "FBA_US" in counted and "FBA_CA" in latest:
+        out["ca_copies"] = [a for a in out["ca_copies"] if not own_stock_possible(
+            ca_ship, a, latest["FBA_CA"], counted["FBA_US"]["date"])]
 
     try:
         from products import get_cost_map_db
@@ -1512,7 +1568,8 @@ def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
 
     Current month: what sold since the reports comes off, per marketplace from
     its own FBA report's date (marketplaces whose FBA report isn't counted, or
-    that no location stocks, are left out) —
+    that no location stocks, are left out; Canada orders of products whose
+    Canada row repeats US stock go by the FBA US report — CA_FROM_US) —
       • actual orders × unit cost up to the day before the day its orders are
         imported to (that day is partial);
       • then the rest of the month: the same days' orders a year earlier × unit
@@ -1608,6 +1665,9 @@ def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
                 continue
             q_mkts = sorted({sales_market(k) for k in mkts})
             got = False
+            # whole-company COGS: from the marketplaces' own days (Canada
+            # orders of copies are a sliver of amazon.ca)
+            real_days = [v for k, v in mkts.items() if k != CA_FROM_US] or list(mkts.values())
             for yy in (d.year - 1, d.year - 2):
                 if (yy, d.month) >= (today.year, today.month):
                     continue                               # not over yet
@@ -1627,7 +1687,7 @@ def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
                     break
             if not got:
                 dim = calendar.monthrange(d.year, d.month)[1]
-                fallback += _month_cogs(d.year, d.month) * (d2.day - min(mkts.values()) + 1) / dim
+                fallback += _month_cogs(d.year, d.month) * (d2.day - min(real_days) + 1) / dim
             d = d2 + timedelta(days=1)
     estimate_value = fallback + sum(
         min(u, max(0.0, held.get(a, 0) - capped.get(a, 0))) * uc(a) for a, u in proj.items())

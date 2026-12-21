@@ -191,6 +191,25 @@ def mirror_case():
     return make_inputs(ser, QUIET, reports=reps, themes=themes), _day(QUIET, T - 1)
 
 
+def mirror_now_case():
+    """X as in mirror_case, but the Canada rows copy the US rows to the last day,
+    which ends short: 40 units against 15 a day. A note on day 140 (Canada)."""
+    T = 150
+    ser = {}
+    for k in range(1, 5):
+        ser[(f"P{k}", US)], ser[(f"P{k}", CA)] = np.full(T, 10.0), np.full(T, 5.0)
+    us, ca = np.full(T, 10.0), np.full(T, 5.0)
+    ser[("X", US)], ser[("X", CA)] = us, ca
+    a135 = int(40 + (us[135:149] + ca[135:149]).sum())
+    reps = [(60, "FBA_US", "X", 2200, 0, 0), (60, "FBA_CA", "X", 400, 0, 0),       # CA's own stock
+            (100, "FBA_US", "X", 1600, 0, 0), (100, "FBA_CA", "X", 1600, 0, 0),    # mirror
+            (135, "FBA_US", "X", a135, 0, 0), (135, "FBA_CA", "X", a135, 0, 0),
+            (149, "FBA_US", "X", 40, 0, 0), (149, "FBA_CA", "X", 40, 0, 0)]        # short
+    themes = {a: "fam" for a in ("X", "P1", "P2", "P3", "P4")}
+    notes = [(140, "X", CA, "Ads", "paused ads, low stock")]
+    return make_inputs(ser, QUIET, reports=reps, notes=notes, themes=themes), _day(QUIET, T - 1)
+
+
 def tail_case(with_reports):
     """Z sells for 100 days, then nothing for 90 days (to the last day)."""
     T = 190
@@ -333,19 +352,56 @@ class SpecTests(unittest.TestCase):
 
     def test_03b_cover_of_a_shared_pool(self):
         """Cover days divide a pool by every market selling from it: on mirror days
-        Canada sells from the US pool, so both rows divide by US + Canada sales."""
-        inp, end = mirror_case()
-        D = so.detect(inp, end=end, debug=True)["debug"]
-        P, E, info = D["P"], D["E"], D["info"]
+        Canada sells from the US pool, so the US and the Canada rows both show the US
+        stock over US + Canada sales (10 + 5 a day here), and the Canada row says it
+        is US stock. Owner notes use the same cover."""
+        inp, end = mirror_now_case()
+        res = so.detect(inp, end=end, debug=True)
+        D = res["debug"]
+        P, E = D["P"], D["E"]
+        t = P["T"] - 1
         kus, kca = P["sidx"][("X", US)], P["sidx"][("X", CA)]
-        e = lambda k, t: so._recent_expected(E, k, t)
-        t = 110                                                   # Canada mirrors the US
-        self.assertGreater(e(kca, t), 0)
-        for k in (kus, kca):
-            self.assertAlmostEqual(so._pool_rate(P, E, info, k, t), e(kus, t) + e(kca, t))
-        t = 80                                                    # Canada's own stock
-        for k in (kus, kca):
-            self.assertAlmostEqual(so._pool_rate(P, E, info, k, t), e(k, t))
+        e = {k: float(np.nanmean(E[k, t - 6:t + 1])) for k in (kus, kca)}
+        self.assertAlmostEqual(e[kus], 10.0, delta=1.0)
+        self.assertAlmostEqual(e[kca], 5.0, delta=0.5)
+        rows = {r["marketplace"]: r for r in res["now"] if r["asin"] == "X"}
+        self.assertEqual(set(rows), {US, CA})
+        for m in (US, CA):
+            self.assertEqual(rows[m]["stock_now_low"], 40)
+            self.assertAlmostEqual(rows[m]["cover_days"], 40 / (e[kus] + e[kca]), delta=0.06)
+        self.assertEqual(rows[CA]["stock_from"], "FBA_US")
+        self.assertIsNone(rows[US]["stock_from"])
+        note = next(r for r in res["owner_actions"] if r["asin"] == "X")
+        tn = P["dix"][note["day"]]
+        lb = D["info"][kus]["LB"][tn]
+        en = sum(float(np.nanmean(E[k, tn - 6:tn + 1])) for k in (kus, kca))
+        self.assertAlmostEqual(note["cover_days"], max(lb, 0) / en, delta=0.06)
+        # Canada's own stock (before the mirror stretch): its own sales only
+        t = 80
+        self.assertAlmostEqual(so._pool_rate(P, E, D["U"], D["info"], kca, t),
+                               float(np.nanmean(E[kca, t - 6:t + 1])))
+
+    def test_03d_cover_rate_is_the_last_7_days(self):
+        E = np.array([[1.0, 2, 3, 4, 5, 6, 7, 8], [np.nan] * 8])
+        self.assertAlmostEqual(so._recent_expected(E, 0, 7), 5.0)       # days 1..7
+        self.assertAlmostEqual(so._recent_expected(E, 0, 2), 2.0)       # from day 0
+        self.assertTrue(np.isnan(so._recent_expected(E, 1, 7)))
+
+    def test_03c_uk_cover_counts_the_eu_it_serves(self):
+        """The UK pool also serves the EU marketplaces: its cover divides by both."""
+        T = 150
+        ser = {(f"P{k}", UK): np.full(T, 8.0) for k in range(1, 5)}
+        ser[("U", UK)], ser[("U", "amazon.de")] = np.full(T, 8.0), np.full(T, 8.0)
+        reps = [(135, "FBA_UK", "U", int(40 + 16 * 14), 0, 0), (149, "FBA_UK", "U", 40, 0, 0)]
+        inp = make_inputs(ser, QUIET, reports=reps, themes={a: "fam" for a in ("U", "P1", "P2", "P3", "P4")})
+        res = so.detect(inp, end=_day(QUIET, T - 1), debug=True)
+        E, P = res["debug"]["E"], res["debug"]["P"]
+        k, t = P["sidx"][("U", UK)], P["T"] - 1
+        row = next(r for r in res["now"] if r["asin"] == "U")
+        self.assertEqual(row["stock_now_low"], 40)
+        self.assertAlmostEqual(row["cover_days"], 40 / (float(np.nanmean(E[k, t - 6:t + 1])) + 8.0),
+                               delta=0.06)
+        self.assertLess(row["cover_days"], 3.0)                   # not 40 / 8
 
     def test_04_stock_on_hand_is_not_a_stockout(self):
         inp, (t0, t1) = drop_with_stock("plenty")
