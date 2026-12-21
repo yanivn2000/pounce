@@ -1266,9 +1266,11 @@ def get_inventory_value_basis(conn) -> dict:
 
     # One catalog row per SKU (a SKU listed twice must not double the units).
     # A DB without received_at (not migrated) has no shipment on the way.
-    has_received = "received_at" in {r[1] for r in conn.execute("PRAGMA table_info(shipments)")}
+    _sh_cols = {r[1] for r in conn.execute("PRAGMA table_info(shipments)")}
+    has_received = "received_at" in _sh_cols
     drows = conn.execute(f"""
         SELECT sh.id, sh.name, sh.destination, sh.created_at, sh.status, sh.updated_at,
+               {"sh.address" if "address" in _sh_cols else "NULL"},
                pc.asin, SUM(sl.num_cartons * COALESCE(pc.carton_units, 0))
         FROM shipments sh
         JOIN shipment_lines sl ON sl.shipment_id = sh.id
@@ -1282,9 +1284,10 @@ def get_inventory_value_basis(conn) -> dict:
         ORDER BY sh.created_at, sh.id
     """).fetchall()
     drafts: dict[int, dict] = {}
-    for sid, name, dest, created, status, updated, asin, units in drows:
+    for sid, name, dest, created, status, updated, address, asin, units in drows:
         transit = status == "shipped"
         d = drafts.setdefault(sid, {"id": sid, "name": name, "destination": dest,
+                                    "address": address,
                                     "created": (created or "")[:10],
                                     "kind": "in_transit" if transit else "draft",
                                     "shipped": (updated or "")[:10] if transit else None,
@@ -1362,6 +1365,8 @@ def get_inventory_value_basis(conn) -> dict:
         entry = {"id": d["id"], "name": d["name"], "destination": d["destination"],
                  "created": d["created"], "kind": d["kind"], "shipped": d["shipped"],
                  "units": int(units), "value": value,
+                 "to_spm": dest == "UK" and goes_to_spm(d["name"], d.get("address")),
+                 "by_asin": dict(d["by_asin"]),
                  "status": "counted", "seen": None, "matched_pct": 0.0}
         if units and locs and d["created"]:
             for day in sorted({x for loc in locs for x in days_of[loc]
@@ -1398,6 +1403,37 @@ def get_inventory_value_basis(conn) -> dict:
             for a, u in d["by_asin"].items():
                 out["incoming_units_by_asin"][a] = out["incoming_units_by_asin"].get(a, 0) + u
         out["incoming"].append(entry)
+    return out
+
+
+def goes_to_spm(name, address) -> bool:
+    """A UK shipment to SPM (3PL UK), not straight to FBA UK: its name or
+    address says SPM."""
+    return "SPM" in f"{name or ''} {address or ''}".upper()
+
+
+def way_columns(basis: dict) -> dict[str, dict]:
+    """Shipments marked shipped that the basis still counts as on the way, by
+    the location whose report can't list them before they land there: 3PL UK
+    for shipments to SPM (its report has no inbound) and FBA CA (a shipment is
+    not inbound there until it clears Canadian customs). The Stock overview
+    shows them in that column. Partial / unclear ones are whole, as the Cash
+    forecast counts them.
+    {loc: {"entries": [entry], "by_asin": {asin: units}, "units", "value"}}"""
+    out: dict[str, dict] = {}
+    for e in (basis or {}).get("incoming", []):
+        if e.get("kind") != "in_transit" or e.get("status") == "arrived":
+            continue
+        dest = (e.get("destination") or "").strip().upper()
+        loc = "FBA_CA" if dest == "CA" else ("3PL_UK" if dest == "UK" and e.get("to_spm") else None)
+        if not loc:
+            continue
+        w = out.setdefault(loc, {"entries": [], "by_asin": {}, "units": 0, "value": 0.0})
+        w["entries"].append(e)
+        w["units"] += int(e.get("units") or 0)
+        w["value"] += float(e.get("value") or 0)
+        for a, u in (e.get("by_asin") or {}).items():
+            w["by_asin"][a] = w["by_asin"].get(a, 0) + u
     return out
 
 

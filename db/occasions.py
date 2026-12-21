@@ -235,7 +235,8 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
 
     • each marketplace whose FBA report is counted (US, CA, UK) draws stock
       down from its report's day, that day included, to the day its orders are
-      imported to; the days after that, up to today, at its recent pace;
+      imported to; the days after that, up to today, at its recent pace — and
+      that last day, partial when before today, at least at that pace;
       Canada orders of products whose Canada row repeats US stock (Remote
       Fulfillment) ship from FBA US: they go by the FBA US report (counted or
       not), also when FBA CA is left out (cashflow_module.CA_FROM_US);
@@ -311,6 +312,20 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
                 for asin, by_mkt in pace.items():
                     if by_mkt.get(mkt) and sales_key(mkt, asin, copies) == key:
                         out[asin] = out.get(asin, 0) + by_mkt[mkt] * gap
+            # The last imported day, before today, is partial (imported during
+            # it): its orders so far count, topped up to the recent pace.
+            if last is not None and start <= last < today:
+                day_u: dict[str, float] = {}
+                for asin, u in conn.execute(
+                        f"SELECT UPPER(asin), SUM(quantity) FROM orders WHERE marketplace = ? "
+                        f"AND substr(order_date,1,10) = ? AND {_SOLD_SQL} GROUP BY 1",
+                        (mkt, last.isoformat())).fetchall():
+                    day_u[asin] = float(u or 0)
+                for asin, by_mkt in pace.items():
+                    if by_mkt.get(mkt) and sales_key(mkt, asin, copies) == key:
+                        top = by_mkt[mkt] - day_u.get(asin, 0)
+                        if top > 0:
+                            out[asin] = out.get(asin, 0) + top
     finally:
         if own:
             conn.close()

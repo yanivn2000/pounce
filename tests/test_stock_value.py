@@ -109,3 +109,64 @@ class FreightInCost(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OnTheWayColumns(Base):
+    """Shipments on the way that their destination's report can't list yet —
+    to SPM (no inbound column) and to FBA CA (not inbound before Canadian
+    customs) — show in that location's column of the Stock overview."""
+
+    DAY = "2031-03-10"
+
+    def setUp(self):
+        super().setUp()
+        for loc, rows in (("FBA_US", {"A1": (100, 0, 0)}), ("FBA_CA", {"A1": (7, 0, 0)}),
+                          ("FBA_UK", {"A2": (40, 0, 0)}), ("3PL_UK", {"A2": (60, 0, 0)})):
+            self.report(loc, self.DAY, rows)
+        self.spm = self.shipment("To SPM", "UK", "2031-03-01", {"S2": 2}, status="shipped",
+                                 shipped="2031-03-02")
+        self.conn.execute("UPDATE shipments SET address = 'SPM Logistics, Unit 1' WHERE id = ?",
+                          (self.spm,))
+        self.shipment("UK direct", "UK", "2031-03-01", {"S2": 1}, status="shipped",
+                      shipped="2031-03-02")
+        self.shipment("CA one", "CA", "2031-03-01", {"S1": 3}, status="shipped",
+                      shipped="2031-03-02")
+        self.shipment("CA draft", "CA", "2031-03-01", {"S1": 4})
+        self.shipment("CA in", "CA", "2031-02-01", {"S1": 5}, status="shipped",
+                      shipped="2031-02-02", received="2031-03-01 08:00:00")
+        self.conn.commit()
+
+    def test_spm_and_canada_go_to_their_columns(self):
+        from db import cashflow_module as cf
+        ways = cf.way_columns(self.basis())
+        self.assertEqual(sorted(ways), ["3PL_UK", "FBA_CA"])
+        self.assertEqual([e["name"] for e in ways["3PL_UK"]["entries"]], ["To SPM"])
+        self.assertEqual(ways["3PL_UK"]["by_asin"], {"A2": 20})
+        self.assertEqual([e["name"] for e in ways["FBA_CA"]["entries"]], ["CA one"])
+        self.assertEqual(ways["FBA_CA"]["by_asin"], {"A1": 30})
+        self.assertAlmostEqual(ways["FBA_CA"]["value"], 30 * COST["A1"])
+
+    def test_the_overview_adds_them(self):
+        from db import inventory as inv
+        ov = inv.get_inventory_overview({}, {}, on_the_way={
+            "3PL_UK": {"A2": 20, "A3": 5}, "FBA_CA": {"A1": 30}}).set_index("asin")
+        self.assertEqual(ov.loc["A2", "3PL_UK"], 80)
+        self.assertEqual(ov.loc["A2", "way_3pl_uk"], 20)
+        self.assertEqual(ov.loc["A1", "FBA_CA"], 37)
+        self.assertEqual(ov.loc["A3", "3PL_UK"], 5)              # in no report yet
+        self.assertEqual(ov.loc["A3", "total_available"], 5)
+        self.assertEqual(ov.loc["A2", "total_available"], 40 + 80)
+
+
+class NowPartialDay(Orders):
+    """The last imported day, before today, is partial: its orders so far
+    count, topped up to the recent pace."""
+
+    def test_partial_day_is_topped_up(self):
+        self.report("FBA_UK", ago(5), {"A1": (100, 0, 0), "A2": (400, 0, 0)})
+        self.order(ago(10), "A2", "amazon.co.uk", 60)           # pace: 2 a day
+        self.order(ago(1), "A1", "amazon.co.uk", 1)             # imported to ago(1)
+        now = oc.stock_now(self.basis(), conn=self.conn)
+        self.assertEqual(now["onhand"]["A1"], 99)
+        # today at the pace (2) + the partial day topped up from 0 to the pace (2)
+        self.assertEqual(now["onhand"]["A2"], 400 - 4)

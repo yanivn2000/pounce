@@ -600,11 +600,15 @@ def get_latest_inventory() -> pd.DataFrame:
     return df
 
 
-def get_inventory_overview(cost_map: dict, avg_daily_sales: dict) -> pd.DataFrame:
+def get_inventory_overview(cost_map: dict, avg_daily_sales: dict,
+                           on_the_way: dict | None = None) -> pd.DataFrame:
     """
     Build the wide-format inventory overview table.
     cost_map: {asin: landed_cost}
     avg_daily_sales: {(asin, marketplace): avg_units_per_day}
+    on_the_way: {location: {asin: units}} — shipments on the way that the
+      location's report can't list yet (cashflow_module.way_columns), added to
+      that location's column and kept in way_<location> (units).
     Returns one row per ASIN with columns for each location + computed metrics.
     """
     inv = get_latest_inventory()
@@ -667,6 +671,22 @@ def get_inventory_overview(cost_map: dict, avg_daily_sales: dict) -> pd.DataFram
                 lambda r, L=_loc: int(r[L]) + int(_ib_by_asin[L].get(r["asin"], 0) or 0),
                 axis=1,
             )
+
+    # Shipments on the way to a location whose report can't list them yet
+    # (SPM has no inbound column; FBA CA lists a shipment only after Canadian
+    # customs): added to that location's column, as AWD inbound is to AWD.
+    for _loc, _by in (on_the_way or {}).items():
+        _way = {str(a).upper(): int(u) for a, u in _by.items() if u}
+        if not _way or _loc not in pivot.columns:
+            continue
+        _have = set(pivot["asin"].astype(str).str.upper())
+        _new = [a for a in _way if a not in _have]
+        if _new:
+            pivot = pd.concat([pivot, pd.DataFrame({"asin": _new})], ignore_index=True)
+            pivot = pivot.fillna({c: 0 for c in pivot.columns if c != "asin"})
+        _col = f"way_{_loc.lower()}"
+        pivot[_col] = pivot["asin"].astype(str).str.upper().map(_way).fillna(0).astype(int)
+        pivot[_loc] = pivot[_loc].fillna(0).astype(int) + pivot[_col]
 
     # Attach title — prefer product_name from product_costs (user-defined),
     # fall back to title from inventory snapshots (Amazon CSV placeholder text)

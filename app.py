@@ -406,16 +406,18 @@ def _ca_alone_text(day_iso: str) -> str:
             f"of {_day} in {_nav_where('stock-upload')}.")
 
 
-# An FBA shipment to Canada is in no FBA CA report — not even as inbound —
-# until it clears Canadian customs (seen on our shipments).
-_CA_CUSTOMS_NOTE = ("an FBA shipment to Canada shows in the FBA CA report — not even as "
-                    "inbound — only once it clears Canadian customs")
-# The SPM (3PL UK) stock report lists no inbound: a shipment there shows only
-# as stock growth, which stock sent on to FBA UK hides.
-_UK_SPM_NOTE = ("the SPM stock report lists no inbound, so Pounce can tell a shipment arrived "
-                "there only from stock growth in a fresh SPM report — which stock sent on to "
-                "FBA UK hides. Mark it received on the day SPM receives it, or it may count "
-                "twice")
+# An FBA shipment to Canada is not inbound in the FBA CA report until it
+# clears Canadian customs (seen on our shipments); before that the report may
+# list it as 'working' (afn-inbound-working-quantity), which is not stock.
+_CA_CUSTOMS_NOTE = ("until it clears Canadian customs, an FBA shipment to Canada is not inbound "
+                    "in the FBA CA report — at most it is listed there as 'working', which "
+                    "Pounce does not count")
+# The SPM (3PL UK) stock report lists no inbound: Pounce sees a shipment there
+# arrive only as SPM stock growth or as new FBA UK inbound.
+_UK_SPM_NOTE = ("the SPM stock report lists no inbound. Pounce sees a shipment arrive there only "
+                "as SPM stock growth in a fresh SPM report, or as new FBA UK inbound — and SPM's "
+                "own transfers to FBA UK can make it look arrived early. Mark it received the "
+                "day SPM receives it")
 
 
 def _page_header(section: str, title: str, subtitle: str = "") -> None:
@@ -1653,7 +1655,24 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
         # get_inventory_overview expects {asin: landed_cost} not the full cost dict
         _cost_map_inv = {asin: v.get("landed_cost", 0) for asin, v in _cost_map_raw.items()}
         _avg_sales    = get_avg_daily_sales(days=30)
-        _overview     = get_inventory_overview(_cost_map_inv, _avg_sales)
+        # The Cash forecast's basis: its shipments on the way to SPM / FBA CA
+        # show in those columns (no report lists them yet), and its figures
+        # explain how Value $ here differs from its stock value.
+        _ob, _ways = None, {}
+        try:
+            from db.cashflow_module import (get_inventory_value_basis as _ovb,
+                                            way_columns as _way_cols)
+            _bc = get_conn()
+            try:
+                _ob = _ovb(_bc)
+            finally:
+                _bc.close()
+            _ways = _way_cols(_ob)
+        except Exception:
+            pass
+        _overview     = get_inventory_overview(
+            _cost_map_inv, _avg_sales,
+            on_the_way={_wl: _w["by_asin"] for _wl, _w in _ways.items()})
 
         # ── Compare to Sold form ─────────────────────────────────────────────
         st.markdown("#### 📊 Compare to Sold")
@@ -1916,40 +1935,61 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                 if _ca_day:
                     st.warning(_ca_alone_text(_ca_day))
 
+            # Shipments on the way shown in a location's column (way_columns)
+            for _wl, _w in _ways.items():
+                _wlab = LOCATIONS[_wl]["label"]
+                if _wlab not in _active_cols or not _w["entries"]:
+                    continue
+                _wit = "it" if len(_w["entries"]) == 1 else "them"
+                st.caption(
+                    f"🚢 {_wlab} includes {', '.join(_e['name'] for _e in _w['entries'])} "
+                    f"({_w['units']:,} units, ${_w['value']:,.0f}): marked shipped, not in the "
+                    f"{_wlab} report yet — "
+                    + (f"the SPM report lists no inbound. Once SPM has {_wit}, upload a fresh "
+                       f"SPM report and mark {_wit} received in {_nav_where('shipments')}."
+                       if _wl == "3PL_UK" else
+                       f"FBA CA lists a shipment as inbound only after Canadian customs. Then "
+                       f"the Cash forecast counts {_wit} through the FBA CA report, and {_wit} "
+                       f"leave{'s' if _wit == 'it' else ''} this column (it shows FBA available, "
+                       f"not inbound) until Amazon receives {_wit}."))
+
             # Not the Cash forecast's stock value: say how the two differ, with
             # the amounts (the Cash forecast's figures, from its basis).
-            try:
-                from db.cashflow_module import get_inventory_value_basis as _ovb
-                _bc = get_conn()
-                try:
-                    _ob = _ovb(_bc)
-                finally:
-                    _bc.close()
-            except Exception:
-                _ob = None
             if _ob and _ob.get("snapshot_date"):
                 _ov_d = lambda iso: date.fromisoformat(iso).strftime("%-d %b %Y")
                 _ob_start = round(_ob["onhand_value"] + _ob["incoming_value"])
                 _ob_fba_ib = round(sum(_ob["by_location_parts"].get(_l, {}).get("inbound", 0)
                                        for _l in FBA_LOCATIONS))
-                _ob_way = round(_ob["transit_value"])
+                # On the way, split as the Cash forecast shows it (its parts add
+                # up to its start); those shown above in a column count here too.
+                _ob_way_all = ((_ob_start - round(_ob["onhand_value"]) - round(_ob["draft_value"]))
+                               if _ob["transit_value"] else 0)
+                _ob_way_here = round(sum(_w["value"] for _wl, _w in _ways.items()
+                                         if LOCATIONS[_wl]["label"] in _active_cols))
+                _ob_way = _ob_way_all - _ob_way_here if _ob_way_all - _ob_way_here > 1 else 0
                 _diffs = []
-                if _ob_fba_ib or _ob_way:
-                    _diffs.append(" and ".join(
-                        ([f"FBA inbound (${_ob_fba_ib:,})"] if _ob_fba_ib else [])
-                        + ([f"shipments on the way (${_ob_way:,})"] if _ob_way else []))
-                        + " count there, not here")
+                _not_here = (([f"FBA inbound (${_ob_fba_ib:,})"] if _ob_fba_ib else [])
+                             + ([f"shipments on the way (${_ob_way:,}"
+                                 + (", besides those shown in a column" if _ob_way_here else "")
+                                 + ")"] if _ob_way else []))
+                if _not_here:
+                    _diffs.append(" and ".join(_not_here)
+                                  + (" counts" if len(_not_here) == 1 and _ob_fba_ib else " count")
+                                  + " there, not here")
+                _stale_here = 0.0
                 for _st in _ob["stale"]:
                     _sl = LOCATIONS.get(_st["location"], {}).get("label", _st["location"])
                     if _sl not in _active_cols:
                         continue
                     _age = (date.fromisoformat(_ob["snapshot_date"])
                             - date.fromisoformat(_st["date"])).days
+                    _stale_here += _st["value"]
                     _diffs.append(
                         f"{_sl} is read here at its {'entries' if _st.get('manual') else 'report'} "
                         f"of {_ov_d(_st['date'])}, {_age} days before the other reports — there "
                         f"it is left out (${_st['value']:,.0f}): its stock may have moved or sold "
                         f"since, so here it may also show where it went")
+                _rts_v = 0
                 if _sts_checked and _STS_COL in _overview.columns:
                     _rts_v = round(float((_overview["asin"].str.upper().map(_unit_cost_map)
                                           .fillna(0) * _overview[_STS_COL]).sum()))
@@ -1958,9 +1998,40 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                             f"Ready to ship (${_rts_v:,}) counts here; there, production counts "
                             f"once it is entered as a draft shipment or in "
                             f"{_nav_where('production-stock')}")
+                # A draft whose goods already show as AWD / SPM stock: here its
+                # column and that report's column both hold them.
+                _twice = 0.0
+                for _e in _ob["incoming"]:
+                    if (_e["kind"] == "draft" and _e["status"] == "arrived" and _e.get("seen")
+                            and _e["seen"][0] in ("AWD_US", "AWD_CN", "3PL_UK")
+                            and _e["name"] in _active_cols
+                            and LOCATIONS[_e["seen"][0]]["label"] in _active_cols):
+                        _twice += _e["value"]
+                        _diffs.append(
+                            f"draft {_e['name']} (${_e['value']:,.0f}) already shows in the "
+                            f"{LOCATIONS[_e['seen'][0]]['label']} report: there it counts once, "
+                            f"here twice (its column and the report)")
+                _prod_v = round(_ob["by_location"].get("PRODUCTION", 0))
+                if _prod_v:
+                    _diffs.append(f"production stock entered by hand (${_prod_v:,}) counts "
+                                  f"there, not here")
+                for _pa in _ob.get("pairs_aligned", []):
+                    _diffs.append(
+                        f"{LOCATIONS.get(_pa['location'], {}).get('label', _pa['location'])} is "
+                        f"read there at its {_ov_d(_pa['date'])} report, here at its newer "
+                        f"{_ov_d(_pa['newer'])} one")
                 if not _sts_checked or any(_c and _r not in _active_regions
                                            for _r, _c in _REGION_BASE.items()):
                     _diffs.append("unticked regions are not in Value $ here")
+                else:
+                    # Whatever the items above don't explain
+                    _here_f = float((_overview["asin"].str.upper().map(_unit_cost_map).fillna(0)
+                                     * _overview["Total"]).sum())
+                    _rest = round(_here_f - (_ob_start - _ob_fba_ib - _ob_way - _prod_v
+                                             + _stale_here + _rts_v + _twice))
+                    if abs(_rest) >= 5:
+                        _diffs.append(f"other differences: {'+' if _rest > 0 else '−'}"
+                                      f"${abs(_rest):,} here")
                 st.caption(
                     f"📦 **Value $ here: ${int(_overview['Value $'].sum()):,} — not the stock value "
                     f"of the {_nav_where('cash-forecast')} (${_ob_start:,}, reports of "
@@ -1980,6 +2051,13 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                 "title":   st.column_config.TextColumn("Product", width=200),
                 "Value $": st.column_config.NumberColumn(format="$%d"),
             }
+            for _wl, _w in _ways.items():
+                _wlab = LOCATIONS[_wl]["label"]
+                if _wlab in _active_cols and _w["entries"]:
+                    _ovv_col_cfg[_wlab] = st.column_config.NumberColumn(
+                        help=f"The {_wlab} report's stock, plus shipments on the way that it "
+                             f"can't list yet: " + ", ".join(_e["name"] for _e in _w["entries"])
+                             + ".")
             if _held_cols:
                 _ovv_col_cfg[_HELD_COL] = st.column_config.NumberColumn(
                     format="%d",
@@ -2030,19 +2108,33 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                         _cc = get_conn()
                         try:
                             _ca_day = _ca_alone(_cc)
-                            _ca_way = [_e["name"] for _e in _ca_basis(_cc)["incoming"]
-                                       if _e["kind"] == "in_transit" and _e["status"] != "arrived"
-                                       and (_e["destination"] or "").strip().upper() == "CA"]
+                            try:
+                                _ca_inc = [_e for _e in _ca_basis(_cc)["incoming"]
+                                           if _e["kind"] == "in_transit"
+                                           and _e["status"] != "arrived"
+                                           and (_e["destination"] or "").strip().upper() == "CA"]
+                            except Exception:
+                                _ca_inc = []
                         finally:
                             _cc.close()
                         if _ca_day == _snap_date_upload:
                             st.info(_ca_alone_text(_ca_day))
+                        _ca_way = [_e["name"] for _e in _ca_inc if _e["status"] != "partial"]
+                        _ca_part = [f"{_e['name']} ({_e['matched_pct']:.0f}%)" for _e in _ca_inc
+                                    if _e["status"] == "partial"]
+                        _cit = "it" if len(_ca_way) == 1 else "them"
                         if _ca_way:
-                            st.info(f"🇨🇦 Not in this report yet: {', '.join(_ca_way)}. Note: "
-                                    f"{_CA_CUSTOMS_NOTE}. The Cash forecast counts "
-                                    + ("it" if len(_ca_way) == 1 else "them")
-                                    + f" as on the way until the goods show in a report or you "
-                                    f"mark {'it' if len(_ca_way) == 1 else 'them'} received.")
+                            st.info(f"🇨🇦 No new inbound in this report for {', '.join(_ca_way)}: "
+                                    f"the Cash forecast counts {_cit} as on the way. Note: "
+                                    f"{_CA_CUSTOMS_NOTE}. If FBA CA already received {_cit} "
+                                    f"(straight to available, between two uploads), mark {_cit} "
+                                    f"received in {_nav_where('shipments')}, or "
+                                    f"{'it counts' if _cit == 'it' else 'they count'} twice.")
+                        if _ca_part:
+                            st.info(f"🇨🇦 Partly in this report as new inbound: "
+                                    f"{', '.join(_ca_part)}. The Cash forecast still adds the "
+                                    f"whole shipment until most of it shows, so that part counts "
+                                    f"twice for now — mark it received once FBA CA has it.")
 
         st.divider()
 
@@ -4535,8 +4627,7 @@ div:has(#ship-list-nav-marker) ~ div button {
                     if _cnt.get("status") == "arrived":
                         _how = (f"Its goods already show in the {_where}, so the Cash forecast "
                                 f"counts it through that report, not on top of it. Mark it "
-                                f"received once it is received there — the stock value "
-                                f"doesn't change.")
+                                f"received once it is received there.")
                     else:
                         _how = ("Until its goods show in the destination's inventory report, the "
                                 "Cash forecast adds it"
@@ -4546,13 +4637,17 @@ div:has(#ship-list-nav-marker) ~ div button {
                     st.info(
                         "🚢 On the way" + (f" — marked shipped on {_shipped_on}" if _shipped_on
                                           else "") + ". " + _how)
+                    from db.cashflow_module import goes_to_spm as _to_spm
                     if (sel_ship.get("destination") or "").strip().upper() == "CA" \
-                            and _cnt.get("status") != "arrived":
-                        st.caption(f"🇨🇦 Canada: {_CA_CUSTOMS_NOTE}. Until then no report "
-                                   f"shows it: the Cash forecast counts it from this shipment.")
+                            and _cnt.get("status") not in ("arrived", "partial"):
+                        st.caption(f"🇨🇦 Canada: {_CA_CUSTOMS_NOTE}. Until then the Cash "
+                                   f"forecast counts it from this shipment, and the Stock "
+                                   f"overview shows it in FBA CA.")
                     if (sel_ship.get("destination") or "").strip().upper() == "UK" \
+                            and _to_spm(sel_ship.get("name"), sel_ship.get("address")) \
                             and _cnt.get("status") != "arrived":
-                        st.caption(f"🇬🇧 UK: {_UK_SPM_NOTE}.")
+                        st.caption(f"🇬🇧 SPM: {_UK_SPM_NOTE}. Until then the Stock overview "
+                                   f"shows it in 3PL UK.")
                     if st.button("📥 Mark as received", type="primary", key=f"ship_recv_{_ctx}"):
                         mark_received(_sid)
                         st.rerun()
@@ -9440,7 +9535,7 @@ if _page == "cash-forecast":
                  "sales that the 📦 stock value takes off (the rest of this month and each later "
                  "month's 🏭 Monthly COGS), so it also moves the month the stock runs out."
         ) / 100.0
-        _cf_growth_pct = int(_cf_growth * 100)
+        _cf_growth_pct = round(_cf_growth * 100)
         if str(_cf_growth_pct) != st.session_state.get("_cf_saved_amz_growth", ""):
             set_setting(_cf_conn, "amz_growth", _cf_growth_pct)
             st.session_state["_cf_saved_amz_growth"] = str(_cf_growth_pct)
@@ -9825,8 +9920,9 @@ if _page == "cash-forecast":
                     "Sellerboard cost where there is none). "
                     + ("Freight and duty are in it where set. "
                        if _inv_basis["freight_in_cost"] else
-                       "That is factory cost: freight, duty and inbound fees are not in it "
-                       "(Products has no field for them yet). ")
+                       "That is factory cost: freight, duty and inbound fees are not in it — "
+                       "no freight or duty is entered anywhere yet (the Landed ($) in Products "
+                       "adds a flat placeholder, not used here). ")
                     + "The table shows it at each month's end."
                 ]
                 # Shown parts add up to the shown total (rounded once).
@@ -9858,9 +9954,10 @@ if _page == "cash-forecast":
                     + "".join(f" + {_p}" for _p in _incoming_parts)
                     + f" = **${_start_r:,}**."
                     + (f" FBA 'reserved' ({_n(_inv_basis['reserved']['units'], 'unit')}, "
-                       f"${_inv_basis['reserved']['value']:,.0f}) is left out: it is mostly "
-                       f"customer orders placed before the report day, waiting to ship — sold "
-                       f"already."
+                       f"${_inv_basis['reserved']['value']:,.0f}) is left out: mostly "
+                       f"customer orders waiting to ship — sold already. Part of it can be "
+                       f"stock Amazon is moving between its warehouses, so the start may be "
+                       f"a little low."
                        if _inv_basis.get("reserved", {}).get("units") else ""))
                 try:
                     from db.occasions import stock_value_now as _sv_now
@@ -9869,9 +9966,14 @@ if _page == "cash-forecast":
                         f"**Now ({_inv_d(_inv_dt.date.today().isoformat())}): about "
                         f"${round(_now_v['value']):,}** — the start less what was ordered since "
                         f"each report's day"
-                        + (" (the days whose orders are not imported yet at the recent pace)"
-                           if _now_v["now"]["est_days"] else "")
-                        + ".")
+                        + (" (the days whose orders are not fully imported yet at the recent "
+                           "pace)" if _now_v["now"]["est_days"] and _now_v["now"]["daily"] else "")
+                        + "."
+                        + (" No orders are imported for "
+                           + ", ".join(_now_v["now"]["no_orders"])
+                           + ": nothing is taken off for "
+                           + ("it" if len(_now_v["now"]["no_orders"]) == 1 else "them") + "."
+                           if _now_v["now"].get("no_orders") else ""))
                 except Exception as _now_err:
                     _cap.append(f"Now: could not be computed ({_now_err}).")
                 for _pa in _inv_basis.get("pairs_aligned", []):
@@ -9995,8 +10097,8 @@ if _page == "cash-forecast":
                                      f"be an earlier shipment — if this one is in, mark it received)")
                         if (_dr["destination"] or "").strip().upper() == "CA":
                             _note += f" — Canada: {_CA_CUSTOMS_NOTE}"
-                        elif (_dr["destination"] or "").strip().upper() == "UK":
-                            _note += f" — UK: {_UK_SPM_NOTE}"
+                        elif _dr.get("to_spm"):
+                            _note += f" — SPM: {_UK_SPM_NOTE}"
                         _cap.append(f"• {_dr['name']} ${_dr['value']:,.0f}{_since}{_note}")
                         if _days is not None and _days > _ON_THE_WAY_DAYS:
                             _long_way.append((_dr, _days))
