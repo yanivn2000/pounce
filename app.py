@@ -18,7 +18,7 @@ from excel_builder import build_excel
 from products import (
     load_products, save_products, calc_breakeven_roas, calc_landed_cost,
     import_csv, get_cost_map, products_exist, COLUMNS,
-    load_products_db, save_products_db, get_cost_map_db, products_exist_db,
+    load_products_db, save_products_db, get_ads_cost_map, products_exist_db,
     delete_product_db, migrate_csv_to_db, DB_COLUMNS,
 )
 from db.database import init_db, get_conn, flag_force_logout, check_and_clear_force_logout, list_force_logout_users
@@ -1651,9 +1651,9 @@ if _page == "occasions":
 if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
     # ── STOCK OVERVIEW ───────────────────────────────────────────────────────
     if _page == "stock":
-        _cost_map_raw = get_cost_map_db()
-        # get_inventory_overview expects {asin: landed_cost} not the full cost dict
-        _cost_map_inv = {asin: v.get("landed_cost", 0) for asin, v in _cost_map_raw.items()}
+        # get_inventory_overview expects {asin: unit cost}: the app-wide one
+        # (Value $ below is priced from it too)
+        _cost_map_inv = get_unified_unit_cost_map()
         _avg_sales    = get_avg_daily_sales(days=30)
         # The Cash forecast's basis: its shipments on the way to SPM / FBA CA
         # show in those columns (no report lists them yet), and its figures
@@ -7915,8 +7915,17 @@ if _page == "ads":
             )
 
             if products_exist_db():
-                cost_map = get_cost_map_db()
-                st.success(f"✅ Product cost data loaded — break-even ROAS calculated dynamically for {len(cost_map)} products.")
+                # Unit cost = the one the stock value uses (BOM / Sellerboard);
+                # FBA fee and "new product" from the catalog.
+                cost_map = get_ads_cost_map()
+                _n_costed = sum(1 for _e in cost_map.values() if _e["landed_cost"] > 0)
+                _n_uncosted = len(cost_map) - _n_costed
+                st.success(f"✅ Unit costs loaded for {_n_costed} products — "
+                           f"break-even ROAS includes the product cost.")
+                if _n_uncosted:
+                    st.caption(f"{_n_uncosted} catalog product(s) have no unit cost "
+                               f"(no BOM parts or Sellerboard COGS): their campaigns' "
+                               f"break-even leaves product cost out.")
             else:
                 st.warning("⚠️ No product cost data found. Using default ROAS target. Set it up in **Catalog › Products**.")
                 cost_map = {}

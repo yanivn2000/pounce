@@ -813,7 +813,8 @@ def analyze_with_products(sp_path: str, sb_path: str,
     """
     Main entry point with per-ASIN product costs and new placement algorithm.
     cost_map = {asin: {product_cost, shipping_cost, customs_cost, fba_fee,
-                       landed_cost, is_new_product}}
+                       landed_cost, is_new_product}} — products.get_ads_cost_map(),
+    where landed_cost is the app-wide unit cost in USD.
     Price is calculated dynamically from report: Total Sales / Total Orders.
     Falls back to global target_roas for campaigns without ASIN match.
     """
@@ -832,7 +833,7 @@ def analyze_with_products(sp_path: str, sb_path: str,
         if cost_map and avg_price > 0:
             for asin, costs in cost_map.items():
                 if asin.upper() in campaign_name.upper():
-                    landed_cost_usd = costs['landed_cost']          # product+ship+customs in USD
+                    landed_cost_usd = costs['landed_cost']          # unit cost (incl. any freight) in USD
                     landed_local    = landed_cost_usd * fx_rate      # convert to local currency
 
                     # FBA pick & pack from imported fees, fallback to product_costs.fba_fee

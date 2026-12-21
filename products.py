@@ -188,6 +188,12 @@ def delete_product_db(asin: str):
 def get_cost_map_db() -> dict:
     """Returns {ASIN: {product_cost, shipping_cost, customs_cost, fba_fee, landed_cost, is_new_product}}
     fba_fee is kept as a DB fallback even though it's no longer shown in the UI.
+
+    Not a unit cost: the product_costs view sums product_components, which
+    nothing fills since the BOM moved to the catalog's part_id_1 / part_id_2,
+    so product_cost (and landed_cost with it) is 0 unless that table is set.
+    For the unit cost use db.productions.get_unified_unit_cost_map(), or
+    get_ads_cost_map() for this map with it as landed_cost.
     """
     from db.database import get_conn
     conn = get_conn()
@@ -213,6 +219,47 @@ def get_cost_map_db() -> dict:
             "fba_fee":        fba,
             "landed_cost":    pc + sc + cc,
             "is_new_product": bool(r["is_new_product"]),
+        }
+    return result
+
+
+def get_ads_cost_map() -> dict:
+    """The Ads analyzer's cost map, shaped like get_cost_map_db():
+    {ASIN (upper): {product_cost, shipping_cost, customs_cost, fba_fee,
+    landed_cost, is_new_product}}.
+
+    landed_cost is the app-wide unit cost the stock value uses
+    (db.productions.get_unified_unit_cost_map: a product cost set in
+    product_costs, else the BOM from part_id_1 / part_id_2, else Sellerboard
+    COGS; plus any shipping / customs set there). fba_fee and is_new_product
+    come from the catalog. An ASIN with a unit cost but no catalog row
+    (Sellerboard only) is in the map with no FBA fee.
+
+    The parts always add up to landed_cost: shipping / customs count only when
+    there is a unit cost (the unified map never prices freight alone), and
+    product_cost is the rest.
+    """
+    from db.productions import get_unified_unit_cost_map
+    catalog = {str(a).strip().upper(): e for a, e in get_cost_map_db().items()}
+    unit = {str(a).strip().upper(): float(c or 0)
+            for a, c in get_unified_unit_cost_map().items()}
+    result = {}
+    for asin in sorted(set(catalog) | set(unit)):
+        if not asin:
+            continue
+        e = catalog.get(asin, {})
+        landed = max(unit.get(asin, 0.0), 0.0)
+        if not e and not landed:
+            continue                    # a zero Sellerboard cost, nothing else
+        sc =float(e.get("shipping_cost") or 0) if landed else 0.0
+        cc = float(e.get("customs_cost") or 0) if landed else 0.0
+        result[asin] = {
+            "product_cost":   max(landed - sc - cc, 0.0),
+            "shipping_cost":  sc,
+            "customs_cost":   cc,
+            "fba_fee":        float(e.get("fba_fee") or 0),
+            "landed_cost":    landed,
+            "is_new_product": bool(e.get("is_new_product", False)),
         }
     return result
 
