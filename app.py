@@ -2059,7 +2059,7 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
 
         # SPM / 3PL UK upload
         st.markdown("### 🏢 3PL UK — SPM")
-        st.markdown(f"<p style='font-size:0.83rem;color:{T['text_secondary']};'>Upload the SPM stock report CSV. SKUs are mapped to ASINs below.</p>", unsafe_allow_html=True)
+        st.markdown(f"<p style='font-size:0.83rem;color:{T['text_secondary']};'>Upload the stock report as SPM sends it (Excel .xls / .xlt — Client, SKU, Name, StockLevel — or a CSV / .xlsx export). SKUs are mapped to ASINs below. The report lists no inbound: a shipment to SPM shows only once it is in stock.</p>", unsafe_allow_html=True)
 
         # Show the result of the previous import (survives the post-import rerun)
         _spm_msg = st.session_state.pop("_spm_import_msg", None)
@@ -2074,7 +2074,10 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                 st.info("Map them in the **SKU → ASIN Mapping** section below, then re-import.")
             if not _spm_msg["n"] and not _spm_msg["w"] and not _spm_msg["unmapped"]:
                 st.warning("No rows imported — check the CSV has **SKU** and **OnHand** columns with data rows.")
-        _spm_f = st.file_uploader("SPM Stock Report", type=["csv", "txt"], key="spm_upload")
+        _spm_f = st.file_uploader("SPM Stock Report", type=["xls", "xlt", "xlsx", "csv", "txt"],
+                                  key="spm_upload",
+                                  help="The stock report as SPM sends it (Excel: Client, SKU, "
+                                       "Name, StockLevel), or a CSV export.")
 
         # Pre-filled template: SPM's exact columns + the latest recorded on-hand,
         # so the user can edit current values and re-upload.

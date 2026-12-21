@@ -388,23 +388,62 @@ def _norm_sku(s) -> str:
     return s
 
 
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"     # Excel 97-2003 (.xls / .xlt)
+_ZIP_MAGIC = b"PK\x03\x04"                               # .xlsx
+
+# SPM's stock column: 'StockLevel' in the report they send (Client, SKU, Name,
+# StockLevel); 'OnHand' in the older CSV export (+ InTransit / OnOrder).
+_SPM_STOCK_COLS = ("stocklevel", "stock level", "onhand", "on hand")
+
+
+def _spm_to_df(file_obj) -> pd.DataFrame:
+    """SPM's stock report as they send it — an Excel 97-2003 file (.xls/.xlt) —
+    or an .xlsx or CSV export. First sheet; the header is the first row with a
+    'SKU' cell (title rows above it are skipped). All cells as text."""
+    raw = file_obj.read()
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    if raw[:8] == _OLE2_MAGIC or raw[:4] == _ZIP_MAGIC:
+        grid = pd.read_excel(io.BytesIO(raw), sheet_name=0, header=None, dtype=str,
+                             engine="xlrd" if raw[:8] == _OLE2_MAGIC else "openpyxl")
+        head = next((i for i, row in grid.iterrows()
+                     if any(str(v).strip().upper() == "SKU" for v in row if pd.notna(v))), None)
+        if head is None:
+            return pd.DataFrame(columns=[str(c) for c in grid.iloc[0]] if len(grid) else [])
+        df = grid.iloc[head + 1:].reset_index(drop=True)
+        df.columns = [str(c).strip() if pd.notna(c) else f"col{i}"
+                      for i, c in enumerate(grid.iloc[head])]
+        return df.dropna(how="all")
+    return _csv_to_df(io.BytesIO(raw))
+
+
 def import_spm_csv(file_obj, snapshot_date: str = None) -> tuple[int, list[str], list[str]]:
     """
-    Parse an SPM (UK 3PL) CSV. Returns (imported SKUs, warnings, unmapped_skus).
+    Parse an SPM (UK 3PL) stock report — the Excel file SPM sends (Client, SKU,
+    Name, StockLevel) or a CSV/.xlsx export (SKU, Name, OnHand[, InTransit,
+    OnOrder]). Returns (imported SKUs, warnings, unmapped_skus).
     Unmapped SKUs need to be resolved via the sku_asin_map table. SKUs mapped
-    to the same ASIN are summed into that ASIN's 3PL_UK row.
+    to the same ASIN are summed into that ASIN's 3PL_UK row. A file without a
+    stock column is refused (importing it would set every product to 0).
     """
     if snapshot_date is None:
         snapshot_date = str(date.today())
     warnings = []
     try:
-        df = _csv_to_df(file_obj)
+        df = _spm_to_df(file_obj)
     except Exception as e:
-        return 0, [f"Failed to read CSV: {e}"], []
+        return 0, [f"Failed to read the SPM file: {e}"], []
 
-    df.columns = [c.strip() for c in df.columns]
-    if "SKU" not in df.columns:
+    df.columns = [str(c).strip() for c in df.columns]
+    by_low = {c.lower(): c for c in df.columns}
+    sku_col = by_low.get("sku")
+    if not sku_col:
         return 0, [f"No SKU column. Columns: {list(df.columns)}"], []
+    stock_col = next((by_low[c] for c in _SPM_STOCK_COLS if c in by_low), None)
+    if not stock_col:
+        return 0, [f"No stock column (StockLevel or OnHand). Columns: {list(df.columns)}"], []
+    name_col = by_low.get("name")
+    in_cols = [by_low[c] for c in ("intransit", "onorder") if c in by_low]
 
     # Load existing SKU→ASIN map
     conn = get_conn()
@@ -425,7 +464,7 @@ def import_spm_csv(file_obj, snapshot_date: str = None) -> tuple[int, list[str],
     rows = []
     unmapped = []
     for _, row in df.iterrows():
-        sku = _text(row.get("SKU"))
+        sku = _text(row.get(sku_col))
         if not sku:
             continue
         asin = sku_map.get(sku) or norm_map.get(_norm_sku(sku))
@@ -433,9 +472,9 @@ def import_spm_csv(file_obj, snapshot_date: str = None) -> tuple[int, list[str],
             unmapped.append(sku)
             continue
         rows.append(_sku_row(
-            asin, sku, _text(row.get("Name")),
-            units_available=_int(row, "OnHand"),
-            units_inbound=_int(row, "InTransit") + _int(row, "OnOrder"),
+            asin, sku, _text(row.get(name_col)) if name_col else "",
+            units_available=_int(row, stock_col),
+            units_inbound=sum(_int(row, c) for c in in_cols),
         ))
     rows = _dedupe_skus(rows, warnings)
 
