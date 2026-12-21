@@ -5,6 +5,7 @@ Streamlit web app for triple gifted advertising team.
 
 import streamlit as st
 import streamlit_authenticator as stauth
+import ui_money
 import tempfile
 import os
 import uuid
@@ -121,6 +122,9 @@ SESSION_DIR = os.path.join(tempfile.gettempdir(), f"amazon_ads_{st.session_state
 os.makedirs(SESSION_DIR, exist_ok=True)
 
 # ── Page config ───────────────────────────────────────────────────────────────
+# A pair of "$" in Streamlit text is LaTeX: escape them app-wide (ui_money).
+ui_money.install()
+
 st.set_page_config(
     page_title="Pounce",
     page_icon="🐾",
@@ -1708,6 +1712,19 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
             # ── Ready to ship + per-draft-shipment columns ────────────────────
             _shp_data = get_overview_shipment_data()
 
+            # Production / draft shipments of products with no ASIN yet (new
+            # products): their own rows, keyed by SKU, priced by their BOM.
+            _no_asin = _shp_data.get("no_asin", {})
+            _new_keys = [k for k in _no_asin if k not in set(_overview["asin"].astype(str))]
+            if _new_keys:
+                _add = pd.DataFrame({"asin": _new_keys,
+                                     "title": [f"{_no_asin[k]} — no ASIN yet"
+                                               for k in _new_keys]})
+                _overview = pd.concat([_overview, _add], ignore_index=True)
+                _zero = [c for c in list(LOCATIONS) + ["total_available", "value_usd", "narf_ca"]
+                         if c in _overview.columns]
+                _overview[_zero] = _overview[_zero].fillna(0)
+
             _STS_COL = "Ready to ship"
             _overview[_STS_COL] = (
                 _overview["asin"].map(_shp_data["stock_to_ship"]).fillna(0).astype(int)
@@ -1845,7 +1862,12 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
             # Value $: app-wide unified per-ASIN cost (BOM + landed override +
             # Sellerboard fallback). Same map the Cash Flow inventory value uses,
             # so both views price stock identically.
-            _unit_cost_map = get_unified_unit_cost_map()
+            _unit_cost_map = dict(get_unified_unit_cost_map())
+            if _no_asin:
+                from db.productions import get_sku_unit_cost_map as _sku_cost
+                _sku_costs = _sku_cost()
+                for _k in _no_asin:
+                    _unit_cost_map.setdefault(str(_k).upper(), _sku_costs.get(str(_k).upper(), 0))
             _overview["Value $"] = (
                 _overview["asin"].str.upper().map(_unit_cost_map).fillna(0)
                 * _overview["Total"]
@@ -1888,6 +1910,11 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                           + _held_cols
                           + _sold_cols
                           + ["Value $"])
+
+            # Products with stock in the ticked columns first (in their usual
+            # order), then the rest.
+            _overview = _overview.iloc[
+                (_overview["Total"] <= 0).to_numpy().argsort(kind="stable")]
 
             # ── Totals row ────────────────────────────────────────────────────
             _skip     = {"ASIN", "Title", "asin", "title"}
@@ -1934,6 +1961,15 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                 _cc.close()
                 if _ca_day:
                     st.warning(_ca_alone_text(_ca_day))
+
+            _new_shown = [k for k in _new_keys if (_overview.loc[_overview["asin"] == k, "Total"] > 0).any()]
+            if _new_shown:
+                st.caption(
+                    f"🆕 {len(_new_shown)} product{'s' if len(_new_shown) != 1 else ''} with no "
+                    f"ASIN yet show by SKU ({', '.join(_new_shown)}): only production and draft "
+                    f"shipments hold them, priced at their BOM cost. Add the ASIN in "
+                    f"{_nav_where('products')} to count them everywhere (Cash forecast, Occasion "
+                    f"planner).")
 
             # Shipments on the way shown in a location's column (way_columns)
             for _wl, _w in _ways.items():

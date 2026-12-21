@@ -382,20 +382,32 @@ def get_overview_shipment_data() -> dict:
     Returns {
       "stock_to_ship": {asin: units},   # unallocated production (all shipments subtracted)
       "shipments":     [{"id", "name", "units": {asin: units}}]  # one entry per DRAFT shipment
+      "no_asin":       {sku: product name},  # keyed by SKU above: no ASIN yet
     }
 
     Units = cartons × carton_units, mapped from SKU → ASIN via products_catalog.
+    A product with no ASIN yet (a new one) is keyed by its SKU instead, and
+    listed in no_asin, so its production and drafts still show.
     """
     conn = get_conn()
 
     # SKU → (asin, carton_units)
     sku_map: dict[str, dict] = {}
     for r in conn.execute(
-        "SELECT sku, asin, carton_units FROM products_catalog "
+        "SELECT sku, asin, carton_units, name FROM products_catalog "
         "WHERE sku IS NOT NULL AND sku != ''"
     ).fetchall():
         sku_map[r["sku"]] = {"asin": (r["asin"] or "").strip().upper(),
-                             "cu":   int(r["carton_units"] or 0)}
+                             "cu":   int(r["carton_units"] or 0),
+                             "name": r["name"] or ""}
+    no_asin: dict[str, str] = {}
+
+    def key_of(sku: str, info: dict) -> str:
+        """The ASIN, or for a product with no ASIN yet its SKU (noted)."""
+        if info.get("asin"):
+            return info["asin"]
+        no_asin[sku] = info.get("name", "")
+        return sku
 
     # Production totals per SKU
     prod_totals = get_production_totals()
@@ -417,10 +429,10 @@ def get_overview_shipment_data() -> dict:
         if unalloc <= 0:
             continue
         info = sku_map.get(sku, {})
-        asin = info.get("asin", "")
         cu   = info.get("cu", 0)
-        if asin and cu:
-            stock_to_ship[asin] = stock_to_ship.get(asin, 0) + unalloc * cu
+        if info and cu:
+            k = key_of(sku, info)
+            stock_to_ship[k] = stock_to_ship.get(k, 0) + unalloc * cu
 
     # Per-draft-shipment units by ASIN
     draft_rows = conn.execute(
@@ -435,11 +447,11 @@ def get_overview_shipment_data() -> dict:
         units_by_asin: dict[str, int] = {}
         for ln in lines:
             info = sku_map.get(ln["sku"], {})
-            asin = info.get("asin", "")
             cu   = info.get("cu", 0)
             nc   = int(ln["num_cartons"] or 0)
-            if asin and cu and nc:
-                units_by_asin[asin] = units_by_asin.get(asin, 0) + nc * cu
+            if info and cu and nc:
+                k = key_of(ln["sku"], info)
+                units_by_asin[k] = units_by_asin.get(k, 0) + nc * cu
         shipments.append({
             "id":          ship["id"],
             "name":        ship["name"],
@@ -448,7 +460,7 @@ def get_overview_shipment_data() -> dict:
         })
 
     conn.close()
-    return {"stock_to_ship": stock_to_ship, "shipments": shipments}
+    return {"stock_to_ship": stock_to_ship, "shipments": shipments, "no_asin": no_asin}
 
 
 def get_available_per_sku_excluding(shipment_id: int) -> dict[str, int]:

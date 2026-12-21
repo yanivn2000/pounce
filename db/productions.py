@@ -268,6 +268,30 @@ def get_sku_supplier_cost_map() -> dict:
     return result
 
 
+def get_sku_unit_cost_map() -> dict[str, float]:
+    """{SKU (upper): BOM unit cost} — manufacturer + service of its part_id_1 /
+    part_id_2 items, as calc_product_cost totals them. For products with no
+    ASIN yet, which the per-ASIN cost maps can't price."""
+    conn = get_conn()
+    try:
+        rows = conn.execute("""
+            SELECT pc.sku,
+                   COALESCE(i1.manufacturer_cost, 0) + COALESCE(i1.service_cost, 0)
+                 + COALESCE(i2.manufacturer_cost, 0) + COALESCE(i2.service_cost, 0)
+            FROM   products_catalog pc
+            LEFT JOIN items i1 ON i1.part_id = pc.part_id_1
+            LEFT JOIN items i2 ON i2.part_id = pc.part_id_2
+            WHERE  pc.sku IS NOT NULL AND pc.sku != ''
+        """).fetchall()
+    finally:
+        conn.close()
+    out: dict[str, float] = {}
+    for sku, cost in rows:
+        if cost:
+            out.setdefault(str(sku).strip().upper(), float(cost))
+    return out
+
+
 def get_sku_supplier_map() -> dict:
     """
     Return {sku: [supplier_name, ...]} for all SKU-bearing products.
