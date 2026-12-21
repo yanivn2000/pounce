@@ -1911,10 +1911,14 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                           + _sold_cols
                           + ["Value $"])
 
-            # Products with stock in the ticked columns first (in their usual
-            # order), then the rest.
-            _overview = _overview.iloc[
-                (_overview["Total"] <= 0).to_numpy().argsort(kind="stable")]
+            # Order: products with production waiting (Ready to ship, when
+            # ticked) first, then those with stock in the ticked columns, then
+            # the rest — each group in its usual order.
+            _rank = pd.Series(2, index=_overview.index)
+            _rank[_overview["Total"] > 0] = 1
+            if _sts_checked and _STS_COL in _overview.columns:
+                _rank[_overview[_STS_COL] > 0] = 0
+            _overview = _overview.iloc[_rank.to_numpy().argsort(kind="stable")]
 
             # ── Totals row ────────────────────────────────────────────────────
             _skip     = {"ASIN", "Title", "asin", "title"}
@@ -1962,6 +1966,17 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                 if _ca_day:
                     st.warning(_ca_alone_text(_ca_day))
 
+            if _sts_checked and _STS_COL in _overview.columns:
+                _rts_rows = _overview[_overview[_STS_COL] > 0]
+                if len(_rts_rows):
+                    _rts_val = float((_rts_rows["asin"].str.upper().map(_unit_cost_map).fillna(0)
+                                      * _rts_rows[_STS_COL]).sum())
+                    st.caption(
+                        f"🏭 **Ready to ship: {int(_rts_rows[_STS_COL].sum()):,} units "
+                        f"(${_rts_val:,.0f}) in {len(_rts_rows)} "
+                        f"product{'s' if len(_rts_rows) != 1 else ''}** — the first rows of the "
+                        f"table: production in {_nav_where('productions')} not yet in a "
+                        f"shipment.")
             _new_shown = [k for k in _new_keys if (_overview.loc[_overview["asin"] == k, "Total"] > 0).any()]
             if _new_shown:
                 st.caption(
