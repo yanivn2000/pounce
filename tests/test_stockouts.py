@@ -331,6 +331,22 @@ class SpecTests(unittest.TestCase):
         self.assertTrue((c_ca[100:120] == "out").all())
         self.assertFalse((c_us[100:120] == "out").any())
 
+    def test_03b_cover_of_a_shared_pool(self):
+        """Cover days divide a pool by every market selling from it: on mirror days
+        Canada sells from the US pool, so both rows divide by US + Canada sales."""
+        inp, end = mirror_case()
+        D = so.detect(inp, end=end, debug=True)["debug"]
+        P, E, info = D["P"], D["E"], D["info"]
+        kus, kca = P["sidx"][("X", US)], P["sidx"][("X", CA)]
+        e = lambda k, t: so._recent_expected(E, k, t)
+        t = 110                                                   # Canada mirrors the US
+        self.assertGreater(e(kca, t), 0)
+        for k in (kus, kca):
+            self.assertAlmostEqual(so._pool_rate(P, E, info, k, t), e(kus, t) + e(kca, t))
+        t = 80                                                    # Canada's own stock
+        for k in (kus, kca):
+            self.assertAlmostEqual(so._pool_rate(P, E, info, k, t), e(k, t))
+
     def test_04_stock_on_hand_is_not_a_stockout(self):
         inp, (t0, t1) = drop_with_stock("plenty")
         res = so.detect(inp)

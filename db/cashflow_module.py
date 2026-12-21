@@ -765,15 +765,49 @@ _ON_THE_WAY_DAYS = 60
 _SOLD_SQL = ("COALESCE(order_status, '') <> 'Cancelled' AND COALESCE(asin, '') <> ''")
 
 
+# Sales key of Canada orders of a product whose Canada row repeats US stock:
+# they ship from FBA US, so they draw US stock down from the FBA US report's
+# date (copy_sales_from_us), apart from amazon.ca's own.
+CA_FROM_US = "amazon.ca (sold from US stock)"
+
+
+def copy_sales_from_us(basis: dict, today) -> tuple:
+    """(start day, ASINs) for CA_FROM_US: the copies at the latest Canada report
+    (basis['ca_copies']) and the FBA US report's date (never after today) —
+    also when FBA CA itself is left out. (None, set()) when FBA US is not
+    counted or nothing is a copy."""
+    from datetime import date
+    us = basis["location_dates"].get("FBA_US")
+    copies = set(basis.get("ca_copies") or ())
+    if not us or not copies:
+        return None, set()
+    return min(date.fromisoformat(us), today), copies
+
+
+def sales_key(mkt: str, asin: str, copies: set) -> str:
+    """The starts key an order of asin on mkt is drawn under."""
+    return CA_FROM_US if mkt == "amazon.ca" and asin in copies else mkt
+
+
+def sales_market(key: str) -> str:
+    """The marketplace of a starts key."""
+    return "amazon.ca" if key == CA_FROM_US else key
+
+
 def sales_starts(basis: dict, today) -> tuple[dict, list]:
     """Marketplaces drawing counted stock down, each from its FBA report's date
     (that day included, never after today), and the ones left out because the
-    FBA report they sell from is not counted."""
+    FBA report they sell from is not counted. Canada orders of copies of US
+    stock come under CA_FROM_US (copy_sales_from_us; route rows with
+    sales_key)."""
     from datetime import date
     loc_dates = basis["location_dates"]
     starts = {mkt: min(date.fromisoformat(loc_dates[loc]), today)
               for mkt, loc in _MARKET_FBA.items() if loc in loc_dates}
     left_out = sorted(mkt for mkt, loc in _MARKET_FBA.items() if loc not in loc_dates)
+    us_from, _ = copy_sales_from_us(basis, today)
+    if us_from:
+        starts[CA_FROM_US] = us_from
     return starts, left_out
 
 
@@ -875,15 +909,67 @@ def ca_report_without_us(conn) -> str | None:
     return None if us else ca
 
 
+_US_CA_MARKETS = {"amazon.com": "amazon.com", "amazon.ca": "amazon.ca",
+                  "US": "amazon.com", "CA": "amazon.ca"}
+# Sales per day used to allow for the gap between two downloads of one day:
+# the average over this many full days before the report day.
+_MIRROR_RATE_DAYS = 7
+
+
+def us_ca_daily_sales(rows, days) -> dict:
+    """{day: {UPPER(asin): units a day}} sold on amazon.com + amazon.ca (the
+    marketplaces selling a Canada copy's US units) over the _MIRROR_RATE_DAYS
+    full days before each day. rows: (order day, marketplace, asin, units)."""
+    import datetime as _dt
+    days = sorted(set(days))
+    if not days:
+        return {}
+    by_day: dict[str, dict[str, float]] = {}
+    for d, m, a, u in rows:
+        if m in _US_CA_MARKETS and a and u:
+            row = by_day.setdefault(str(d)[:10], {})
+            row[str(a).upper()] = row.get(str(a).upper(), 0.0) + float(u)
+    out: dict[str, dict[str, float]] = {}
+    for day in days:
+        d0 = _dt.date.fromisoformat(day)
+        tot: dict[str, float] = {}
+        for k in range(1, _MIRROR_RATE_DAYS + 1):
+            for a, u in by_day.get((d0 - _dt.timedelta(days=k)).isoformat(), {}).items():
+                tot[a] = tot.get(a, 0.0) + u
+        out[day] = {a: u / _MIRROR_RATE_DAYS for a, u in tot.items()}
+    return out
+
+
+def mirror_sales_rates(conn, days_of: dict) -> dict:
+    """us_ca_daily_sales for the days both FBA US and FBA CA reported."""
+    import datetime as _dt
+    days = sorted(set(days_of.get("FBA_CA", [])) & set(days_of.get("FBA_US", [])))
+    if not days:
+        return {}
+    lo = (_dt.date.fromisoformat(days[0]) - _dt.timedelta(days=_MIRROR_RATE_DAYS)).isoformat()
+    rows = conn.execute(
+        f"SELECT substr(order_date, 1, 10), marketplace, UPPER(asin), SUM(COALESCE(quantity, 0)) "
+        f"FROM orders WHERE substr(order_date, 1, 10) >= ? AND substr(order_date, 1, 10) < ? "
+        f"AND {_SOLD_SQL} AND marketplace IN ({','.join('?' * len(_US_CA_MARKETS))}) "
+        f"GROUP BY 1, 2, 3", (lo, days[-1], *_US_CA_MARKETS)).fetchall()
+    return us_ca_daily_sales(rows, days)
+
+
 def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS,
-                   ca_ship: dict | None = None):
+                   ca_ship: dict | None = None, rates: dict | None = None):
     """mirrors_for(ca_day) → the ASINs of the FBA CA report of ca_day that
     repeat FBA US stock (Remote Fulfillment, _narf_mirrors): the US units, not
     Canada's. The one rule for every screen (Cash forecast, Stock overview,
     Stock-outs, FBA fees).
 
-    Judged against the US report of the same day. Without one, by the days
-    both reported around it (common days):
+    Judged against the US report of the same day. The two are downloaded
+    apart (minutes or hours), so an ASIN that was a mirror on the common day
+    before stays one while its inbound is equal and its total is within one
+    day of its US + Canada sales (rates, mirror_sales_rates) if that is more
+    than 5 units / 2%.
+
+    Without a US report of the same day, by the days both reported around it
+    (common days):
     - a mirror on the common day before AND the one after stays a mirror (the
       US inbound may have changed in between; real Canada stock arriving and
       gone again between two reports is not a case worth the risk);
@@ -908,7 +994,7 @@ def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS
     cache: dict[str, set] = {}
 
     def on(x: str) -> set:
-        return _narf_mirrors(every[("FBA_CA", x)], every[("FBA_US", x)])
+        return mirrors_for(x)
 
     def own_stock_possible(a: str, since: str, upto: str) -> bool:
         return any(c <= upto and (r is None or r > since) for c, r in ca_ship.get(a, ()))
@@ -917,7 +1003,18 @@ def _mirror_finder(every: dict, days_of: dict, near_days: int = _SAME_ROUND_DAYS
         if ca_day not in cache:
             ca_rows = every.get(("FBA_CA", ca_day), {})
             if ca_day in us_days:
-                found = _narf_mirrors(ca_rows, every[("FBA_US", ca_day)])
+                us_rows = every[("FBA_US", ca_day)]
+                found = _narf_mirrors(ca_rows, us_rows)
+                prev = [x for x in common if x < ca_day][-1:]
+                if prev and rates is not None:
+                    rate = rates.get(ca_day, {})
+                    for a in mirrors_for(prev[0]) - found:
+                        if a not in ca_rows or a not in us_rows:
+                            continue
+                        ca, us = sum(ca_rows[a]), sum(us_rows[a])
+                        if (ca > 0 and us > 0 and ca_rows[a][1] == us_rows[a][1]
+                                and abs(ca - us) <= max(5, 0.02 * max(ca, us), rate.get(a, 0))):
+                            found.add(a)
             else:
                 near = sorted((x for x in us_days if _days_apart(x, ca_day) <= near_days),
                               key=lambda x: (_days_apart(x, ca_day), x))
@@ -952,7 +1049,8 @@ def ca_mirror_asins(conn, ca_day: str) -> set:
     every, days_of = _report_rows(conn, ("FBA_US", "FBA_CA"))
     if ("FBA_CA", ca_day) not in every:
         return set()
-    return _mirror_finder(every, days_of, ca_ship=canada_shipments(conn))(ca_day)
+    return _mirror_finder(every, days_of, ca_ship=canada_shipments(conn),
+                          rates=mirror_sales_rates(conn, days_of))(ca_day)
 
 
 def _next_month_start(y: int, m: int) -> str:
@@ -999,9 +1097,13 @@ def get_inventory_value_basis(conn) -> dict:
            "ca_without_us": ca_report_without_us(conn)}
 
     every, days_of = _report_rows(conn)
-    mirrors_for = _mirror_finder(every, days_of, ca_ship=canada_shipments(conn))
+    mirrors_for = _mirror_finder(every, days_of, ca_ship=canada_shipments(conn),
+                                 rates=mirror_sales_rates(conn, days_of))
 
     latest = {loc: days[-1] for loc, days in days_of.items()}
+    # Copies at the latest Canada report, counted or left out: their Canada
+    # orders ship from US stock (copy_sales_from_us).
+    out["ca_copies"] = sorted(mirrors_for(latest["FBA_CA"])) if "FBA_CA" in latest else []
     votes = [latest[loc] for loc in _REPORT_LOCATIONS if loc in latest] \
         or ([latest["3PL_UK"]] if "3PL_UK" in latest else [])
     ref = min(votes, key=lambda d: (-votes.count(d), d)) if votes else None
@@ -1450,29 +1552,35 @@ def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
     def _month_cogs(y: int, m: int) -> float:
         return _base_month(_gross, y, m, through, amazon_growth) * cogs_pct
 
-    # Marketplaces drawing counted stock down, each from its FBA report's date.
+    # Marketplaces drawing counted stock down, each from its FBA report's date
+    # (Canada orders of copies of US stock from the FBA US one: CA_FROM_US).
     starts, left_out = sales_starts(basis, today)
+    _, copies = copy_sales_from_us(basis, today)
 
     # How far each is imported. That day is partial: actual sales run to the
     # day before, the estimate from that day on.
-    imported_to = orders_imported_to(conn, starts)
-    act_end = {mkt: max(s, min(date.fromisoformat(imported_to[mkt]), today))
-               if mkt in imported_to else s for mkt, s in starts.items()}
+    imported_to = orders_imported_to(conn, {sales_market(k) for k in starts})
+    act_end = {k: max(s, min(date.fromisoformat(imported_to[sales_market(k)]), today))
+               if sales_market(k) in imported_to else s for k, s in starts.items()}
 
     held = {a: basis["units_by_asin"].get(a, 0) + basis["incoming_units_by_asin"].get(a, 0)
             for a in set(basis["units_by_asin"]) | set(basis["incoming_units_by_asin"])}
 
     # ── Actual sales ─────────────────────────────────────────────────────────
     sold: dict[str, float] = {}
-    windows = {mkt: (s, act_end[mkt]) for mkt, s in starts.items() if act_end[mkt] > s}
+    windows = {k: (s, act_end[k]) for k, s in starts.items() if act_end[k] > s}
     if windows:
+        w_mkts = sorted({sales_market(k) for k in windows})
         for mkt, a, day, u in conn.execute(
                 f"SELECT marketplace, UPPER(asin), order_date, SUM(COALESCE(quantity, 0)) "
                 f"FROM orders WHERE order_date >= ? AND order_date < ? AND {_SOLD_SQL} "
-                f"AND marketplace IN ({','.join('?' * len(windows))}) GROUP BY 1, 2, 3",
+                f"AND marketplace IN ({','.join('?' * len(w_mkts))}) GROUP BY 1, 2, 3",
                 [min(w[0] for w in windows.values()).isoformat(),
-                 max(w[1] for w in windows.values()).isoformat(), *windows]).fetchall():
-            lo, hi_excl = windows[mkt]
+                 max(w[1] for w in windows.values()).isoformat(), *w_mkts]).fetchall():
+            k = sales_key(mkt, a, copies)
+            if k not in windows:
+                continue
+            lo, hi_excl = windows[k]
             if lo.isoformat() <= day < hi_excl.isoformat():
                 sold[a] = sold.get(a, 0) + float(u or 0)
     capped = {a: min(u, held.get(a, 0)) for a, u in sold.items()}
@@ -1494,10 +1602,11 @@ def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
             m_end = date(d.year, d.month, calendar.monthrange(d.year, d.month)[1])
             d2 = min(m_end, eom)
             hi = 31 if d2 == m_end else d2.day           # month end takes every later day
-            mkts = {mkt: max(f, d).day for mkt, f in est_from.items() if f <= d2}
+            mkts = {k: max(f, d).day for k, f in est_from.items() if f <= d2}
             if not mkts:
                 d = d2 + timedelta(days=1)
                 continue
+            q_mkts = sorted({sales_market(k) for k in mkts})
             got = False
             for yy in (d.year - 1, d.year - 2):
                 if (yy, d.month) >= (today.year, today.month):
@@ -1506,12 +1615,13 @@ def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
                     f"SELECT marketplace, UPPER(asin), CAST(substr(order_date, 9, 2) AS INTEGER), "
                     f"SUM(COALESCE(quantity, 0)) FROM orders "
                     f"WHERE order_date >= ? AND order_date < ? AND {_SOLD_SQL} "
-                    f"AND marketplace IN ({','.join('?' * len(mkts))}) GROUP BY 1, 2, 3",
-                    [f"{yy}-{d.month:02d}-01", _next_month_start(yy, d.month), *mkts]).fetchall()
+                    f"AND marketplace IN ({','.join('?' * len(q_mkts))}) GROUP BY 1, 2, 3",
+                    [f"{yy}-{d.month:02d}-01", _next_month_start(yy, d.month), *q_mkts]).fetchall()
                 if rows:
                     grow = (1 + amazon_growth) ** (d.year - yy)
                     for mkt, a, day, u in rows:
-                        if mkts[mkt] <= day <= hi:
+                        k = sales_key(mkt, a, copies)
+                        if k in mkts and mkts[k] <= day <= hi:
                             proj[a] = proj.get(a, 0) + float(u or 0) * grow
                     got = True
                     break

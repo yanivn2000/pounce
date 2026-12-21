@@ -943,7 +943,8 @@ if _page == "stock-outs":
             st.dataframe(pd.DataFrame([{
                 "Product":       str(r.get("name") or r["asin"])[:48],
                 "ASIN":          r["asin"],
-                "Mkt":           _SO_MKT.get(r["marketplace"], r["marketplace"]),
+                "Mkt":           _SO_MKT.get(r["marketplace"], r["marketplace"])
+                                 + (" · US stock" if r.get("stock_from") == "FBA_US" else ""),
                 "Status":        _STATUS.get(r.get("status"), r.get("status")),
                 "Since":         r.get("since") or "—",
                 "Lost so far":   r.get("lost_so_far"),
@@ -957,10 +958,17 @@ if _page == "stock-outs":
                     "Lost so far":   st.column_config.NumberColumn(format="%d"),
                     "Lost/day":      st.column_config.NumberColumn(format="%.1f"),
                     "Expected/day":  st.column_config.NumberColumn(format="%.1f"),
+                    "Mkt":           st.column_config.TextColumn(
+                        help="· US stock: the Canada report repeats the US stock (Remote "
+                             "Fulfillment), so Canada sells from the US units — stock and "
+                             "cover are the US row's."),
                     "Stock now (≥)": st.column_config.NumberColumn(
                         format="%d", help="At least this many units: the last report less what "
                                           "sold since (stock that arrived since is not known)."),
-                    "Cover days":    st.column_config.NumberColumn(format="%.0f"),
+                    "Cover days":    st.column_config.NumberColumn(
+                        format="%.0f", help="Stock now over the expected sales per day of every "
+                                            "marketplace selling from that stock (US and Canada "
+                                            "share it under Remote Fulfillment)."),
                     "Last report":   st.column_config.TextColumn(width="medium"),
                 })
             st.caption(f"Data to {_so_data_to}. Cause and Min confidence filter the 🔴/🟠 rows "
@@ -1372,8 +1380,11 @@ if _page == "occasions":
                + ")" if _oc_now["starts"] else "")
             + ". "
             + ("Sales on " + ", ".join(_OC_MKT.get(_m, _m) for _m in _oc_now["left_out"])
-               + " are not taken off: the FBA report they sell from is not counted. "
-               if _oc_now["left_out"] else "")
+               + " are not taken off: the FBA report they sell from is not counted"
+               + (" (except Canada orders of products that repeat US stock — they ship from "
+                  "FBA US)" if "amazon.ca" in _oc_now["left_out"] and _oc_now.get("ca_from_us")
+                  else "")
+               + ". " if _oc_now["left_out"] else "")
             + ("**Incoming** = draft shipments and shipments on the way (marked shipped, not "
                "in the destination's report yet); they count toward cover, but have no arrival "
                "date — 🚚 marks products whose stock on hand runs out before the occasion "
@@ -9262,7 +9273,7 @@ if _page == "cash-forecast":
         build_forecast, _CATEGORIES, MONTHS as CF_MONTHS, COMPANY_LABELS,
         get_setting, set_setting,
         get_inventory_value_forecast, get_inventory_value_basis,
-        get_measured_cogs_pct, adopt_measured_cogs_pct, _ON_THE_WAY_DAYS,
+        get_measured_cogs_pct, adopt_measured_cogs_pct, _ON_THE_WAY_DAYS, CA_FROM_US,
     )
     import sqlite3 as _cf_sqlite
 
@@ -9759,7 +9770,11 @@ if _page == "cash-forecast":
                 if _f0["left_out"]:
                     _cap.append(
                         "Sales on " + ", ".join(_f0["left_out"]) + " are not taken off: "
-                        "the FBA report they sell from is not counted.")
+                        "the FBA report they sell from is not counted."
+                        + (" Canada orders of products that repeat US stock in the Canada "
+                           "report (Remote Fulfillment) still are: they ship from FBA US."
+                           if "amazon.ca" in _f0["left_out"]
+                           and CA_FROM_US in _f0["starts"] else ""))
                 _cap.append(
                     f"Each later month: minus 🏭 Monthly COGS = gross sales of the same month a "
                     f"year earlier × (1 + growth) × {_cogs_pct}% (two years earlier, grown twice, "

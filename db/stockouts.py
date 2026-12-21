@@ -47,7 +47,7 @@ import pandas as pd
 from db.database import get_conn
 from db.occasions import (_fathers_day, _grandparents_day, _mothers_day, _nth_weekday,
                           _valentines)
-from db.cashflow_module import _mirror_finder, canada_shipments
+from db.cashflow_module import _mirror_finder, canada_shipments, us_ca_daily_sales
 
 # ══════════════════════════════ parameters ══════════════════════════════
 SERVING = {"amazon.com": "FBA_US", "amazon.ca": "FBA_CA", "amazon.co.uk": "FBA_UK"}
@@ -406,8 +406,11 @@ def stock_tables(inp, P):
     seen = {}                                  # asin ever listed at loc
     for (loc, d), rows in rep.items():
         seen.setdefault(loc, set()).update(rows)
+    o = inp["orders"]
+    common = set(rep_days.get("FBA_CA", [])) & set(rep_days.get("FBA_US", []))
+    rates = us_ca_daily_sales(zip(o["day"], o["marketplace"], o["asin"], o["units"]), common)
     mirrors_for = _mirror_finder(rep, rep_days, MIRROR_NEAR_DAYS,    # CA day -> set(asin)
-                                 ca_ship=inp.get("ca_ship"))
+                                 ca_ship=inp.get("ca_ship"), rates=rates)
     mirror = {d: mirrors_for(d) for d in rep_days.get("FBA_CA", [])}
     return dict(rep=rep, rep_days=rep_days, seen=seen, mirror=mirror)
 
@@ -1144,9 +1147,42 @@ def make_event(P, s, t0, t1, lab, E, U, cat, info, NM, REL, guard, guard_lab, ph
 
 
 # ══════════════════════════════ outputs ══════════════════════════════
+def _pool_on(info, s, t):
+    """The stock pool series s sells from on day t: Canada on mirror days sells
+    from the US pool (Remote Fulfillment)."""
+    src = info.get(s, {})
+    if src.get("mirror") is not None and src["mirror"][t]:
+        src = src.get("us", src)
+    return src
+
+
+def _recent_expected(E, s, t):
+    w = E[s, max(0, t - 6):t + 1]
+    return np.nanmean(w) if np.isfinite(w).any() else np.nan
+
+
+def _pool_rate(P, E, info, s, t):
+    """Expected sales per day (last 7 days) of every series selling from s's pool
+    on day t — cover days of a shared pool divide by all of them."""
+    pool = _pool_on(info, s, t)
+    own = _recent_expected(E, s, t)
+    if not pool:
+        return own
+    a = P["series"][s][0]
+    tot = 0.0
+    for k, (a2, _) in enumerate(P["series"]):
+        if a2 == a and (k == s or _pool_on(info, k, t) is pool):
+            e = _recent_expected(E, k, t)
+            if np.isfinite(e):
+                tot += e
+    return tot if tot > 0 else own
+
+
 def now_list(P, E, U, cat, info, events):
     """What is short right now (last complete day): ongoing stock events, and products whose
-    stock the reports project as out or short with no event yet."""
+    stock the reports project as out or short with no event yet. Cover days = the pool's
+    stock over the expected sales of every series selling from it (Canada on mirror days
+    sells from the US pool; stock_from says so)."""
     T, days = P["T"], P["days"]
     t = T - 1
     rows = []
@@ -1155,9 +1191,8 @@ def now_list(P, E, U, cat, info, events):
     for s in range(P["S"]):
         a, m = P["series"][s]
         e_now = np.nanmean(E[s, t - 6:t + 1]) if np.isfinite(E[s, t - 6:t + 1]).any() else np.nan
-        src = info.get(s, {})
-        if src.get("mirror") is not None and src["mirror"][t]:
-            src = src.get("us", src)
+        src = _pool_on(info, s, t)
+        from_us = src is not info.get(s, src)                # Canada selling US stock
         last_rep = src.get("reads", [])[-1] if src and src.get("reads") else None
         rep = None if not last_rep else dict(day=last_rep[0], available=last_rep[1],
                                               inbound=last_rep[2], reserved=last_rep[3])
@@ -1171,7 +1206,8 @@ def now_list(P, E, U, cat, info, events):
                                  status="long_out_no_estimate", since=_d(days, k), lost_so_far=0.0,
                                  lost_per_day_7d=0.0, expected_per_day=None, stock_now_low=0,
                                  cover_days=0.0, last_report=rep, stock_state=cat[s, t],
-                                 confidence=None, last_sale=_d(days, int(sold[-1]))))
+                                 confidence=None, last_sale=_d(days, int(sold[-1])),
+                                 stock_from="FBA_US" if from_us else None))
             continue
         if not (e_now >= NOW_MIN_EXPECTED_PER_DAY):
             continue
@@ -1181,14 +1217,16 @@ def now_list(P, E, U, cat, info, events):
         if ev is None and c not in ("out", "maybe_out", "low"):
             continue
         lost7 = float(np.nansum(E[s, t - 6:t + 1]) - U[s, t - 6:t + 1].sum())
+        rate = _pool_rate(P, E, info, s, t)
         rows.append(dict(
             asin=a, name=P["names"].get(a, ""), marketplace=m,
             status=(ev["cause"] if ev else _NOW_STATUS[c]),
             since=ev["start"] if ev else None, lost_so_far=ev["lost_units"] if ev else 0.0,
             lost_per_day_7d=round(max(lost7, 0) / 7, 1), expected_per_day=round(float(e_now), 1),
             stock_now_low=None if not np.isfinite(lb) else int(max(lb, 0)),
-            cover_days=None if not np.isfinite(lb) else round(max(lb, 0) / e_now, 1),
-            last_report=rep, stock_state=c, confidence=ev["confidence"] if ev else None))
+            cover_days=None if not np.isfinite(lb) else round(max(lb, 0) / rate, 1),
+            last_report=rep, stock_state=c, confidence=ev["confidence"] if ev else None,
+            stock_from="FBA_US" if from_us else None))
     rows.sort(key=lambda r: -(r["lost_per_day_7d"] or 0))
     return rows
 
@@ -1217,13 +1255,11 @@ def owner_actions(P, E, U, cat, info, note_rows, events):
                 and dix[e["start"]] - NOTE_ATTACH_BEFORE <= t <= dix[e["end"]] + 3]
         row["events"] = [f'{e["start"]}..{e["end"]} {e["cause"]}/{e["confidence"]}' for e in mine]
         c = cat[s, t]
-        src = info.get(s, {})
-        if src.get("mirror") is not None and src["mirror"][t]:
-            src = src.get("us", src)
+        src = _pool_on(info, s, t)
         lb = src.get("LB", np.full(T, np.nan))[t] if src else np.nan
-        e_now = np.nanmean(E[s, max(0, t - 6):t + 1]) if np.isfinite(E[s, max(0, t - 6):t + 1]).any() else np.nan
+        rate = _pool_rate(P, E, info, s, t)
         row["stock_low_bound"] = None if not np.isfinite(lb) else int(max(lb, 0))
-        row["cover_days"] = None if not (np.isfinite(lb) and e_now > 0) else round(max(lb, 0) / e_now, 1)
+        row["cover_days"] = None if not (np.isfinite(lb) and rate > 0) else round(max(lb, 0) / rate, 1)
         later = [e for e in events if e["asin"] == r["asin"] and e["marketplace"] == r["marketplace"]
                  and e["cause"] == "stockout" and 0 <= dix[e["start"]] - t <= OWNER_OUT_WITHIN_DAYS]
         row["ran_out_on"] = later[0]["start"] if later else None

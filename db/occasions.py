@@ -253,25 +253,29 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
     est_days (days estimated, by marketplace) / left_out / no_orders (counted
     marketplaces with no orders imported) for notes.
     """
-    from .cashflow_module import sales_starts, orders_imported_to, _SOLD_SQL
+    from .cashflow_module import (sales_starts, orders_imported_to, _SOLD_SQL,
+                                  copy_sales_from_us, sales_key, sales_market, CA_FROM_US)
     own = conn is None
     conn = conn or get_conn()
     today = _dt.date.today()
     try:
+        # Canada orders of copies of US stock: under CA_FROM_US, from FBA US's date
         starts, left_out = sales_starts(basis, today)
-        imported_to = orders_imported_to(conn, starts)
-        ends = {m: min(_dt.date.fromisoformat(d[:10]), today) for m, d in imported_to.items()}
+        _, copies = copy_sales_from_us(basis, today)
+        imported_to = orders_imported_to(conn, {sales_market(k) for k in starts})
+        ends_mkt = {m: min(_dt.date.fromisoformat(d[:10]), today) for m, d in imported_to.items()}
+        ends = {k: ends_mkt[sales_market(k)] for k in starts if sales_market(k) in ends_mkt}
         # Each window ends before its last imported day (that day may be partial)
-        other_end = max(ends.values()) if ends else today
+        other_end = max(ends_mkt.values()) if ends_mkt else today
         span = _dt.timedelta(days=lookback_days)
         units_in: dict[str, dict[str, float]] = {}
         for mkt, asin, day, u in conn.execute(
                 f"SELECT marketplace, UPPER(asin), substr(order_date,1,10), SUM(quantity) "
                 f"FROM orders WHERE substr(order_date,1,10) >= ? "
                 f"AND substr(order_date,1,10) < ? AND {_SOLD_SQL} GROUP BY 1, 2, 3",
-                ((min([other_end, *ends.values()]) - span).isoformat(),
+                ((min([other_end, *ends_mkt.values()]) - span).isoformat(),
                  other_end.isoformat())).fetchall():
-            end = ends.get(mkt, other_end)
+            end = ends_mkt.get(mkt, other_end)
             if (end - span).isoformat() <= day < end.isoformat():
                 by_mkt = units_in.setdefault(asin, {})
                 by_mkt[mkt] = by_mkt.get(mkt, 0) + (u or 0)
@@ -280,23 +284,25 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
 
         out: dict[str, float] = {}
         est_days: dict[str, int] = {}
-        for mkt, start in starts.items():
-            if mkt in ends and ends[mkt] >= start:
+        for key, start in starts.items():
+            mkt = sales_market(key)
+            if key in ends and ends[key] >= start:
                 for asin, u in conn.execute(
                         f"SELECT UPPER(asin), SUM(quantity) FROM orders WHERE marketplace = ? "
                         f"AND substr(order_date,1,10) >= ? AND substr(order_date,1,10) <= ? "
                         f"AND {_SOLD_SQL} GROUP BY 1",
-                        (mkt, start.isoformat(), ends[mkt].isoformat())).fetchall():
-                    out[asin] = out.get(asin, 0) + float(u or 0)
+                        (mkt, start.isoformat(), ends[key].isoformat())).fetchall():
+                    if sales_key(mkt, asin, copies) == key:
+                        out[asin] = out.get(asin, 0) + float(u or 0)
             # Days not imported, up to today: after the last imported day, or
             # from the report day itself when orders stop before it
-            last = ends.get(mkt)
+            last = ends.get(key)
             gap = ((today - last).days if (last is not None and last >= start)
                    else (today - start).days + 1)
             if gap > 0:
-                est_days[mkt] = gap
+                est_days[mkt] = max(est_days.get(mkt, 0), gap)
                 for asin, by_mkt in pace.items():
-                    if by_mkt.get(mkt):
+                    if by_mkt.get(mkt) and sales_key(mkt, asin, copies) == key:
                         out[asin] = out.get(asin, 0) + by_mkt[mkt] * gap
     finally:
         if own:
@@ -311,10 +317,12 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
     return {
         "onhand": onhand, "drafts": drafts,
         "daily": {asin: sum(v.values()) for asin, v in pace.items()},
-        "starts": {m: d.isoformat() for m, d in starts.items()},
-        "imported_to": {m: d.isoformat() for m, d in ends.items()},
+        # by marketplace (CA_FROM_US is drawn from the report it sells from too)
+        "starts": {m: d.isoformat() for m, d in starts.items() if m != CA_FROM_US},
+        "ca_from_us": starts[CA_FROM_US].isoformat() if CA_FROM_US in starts else None,
+        "imported_to": {m: d.isoformat() for m, d in ends_mkt.items()},
         "est_days": est_days, "left_out": left_out,
-        "no_orders": sorted(m for m in starts if m not in ends),
+        "no_orders": sorted({sales_market(m) for m in starts if m not in ends}),
     }
 
 
