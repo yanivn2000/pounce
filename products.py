@@ -193,7 +193,8 @@ def get_cost_map_db() -> dict:
     nothing fills since the BOM moved to the catalog's part_id_1 / part_id_2,
     so product_cost (and landed_cost with it) is 0 unless that table is set.
     For the unit cost use db.productions.get_unified_unit_cost_map(), or
-    get_ads_cost_map() for this map with it as landed_cost.
+    get_ads_cost_map() for this map with it as product_cost (landed_cost =
+    it + shipping + customs).
     """
     from db.database import get_conn
     conn = get_conn()

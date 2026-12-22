@@ -116,7 +116,7 @@ class ItemsImport(unittest.TestCase):
         n, warns = self.run_csv("part_id,name,supplier_name\nP1,Mug,Nobody\n")
         self.assertEqual(n, 1)
         self.assertEqual(self.get("P1")["supplier_id"], self.sup)
-        self.assertTrue(any("Supplier not changed" in w for w in warns))
+        self.assertTrue(any("supplier was ignored" in w for w in warns))
 
     def test_a_cost_that_is_not_a_number_is_kept(self):
         self.item("P1", "Mug", 1.0, 0.2)
@@ -124,6 +124,66 @@ class ItemsImport(unittest.TestCase):
         self.assertEqual(n, 1)
         self.assertEqual(self.get("P1")["manufacturer_cost"], 1.0)
         self.assertTrue(any("not a number" in w for w in warns))
+
+    # ── rows of one file that would write the same component ──
+    def test_a_name_repeated_without_part_id_is_skipped_on_an_empty_db(self):
+        n, warns = self.run_csv("name,manufacturer_cost\nMug,1.1\nMug,1.3\nMug,1.5\n")
+        self.assertEqual(n, 0)
+        self.assertEqual(len(warns), 3)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)
+
+    def test_a_name_repeated_without_part_id_leaves_the_one_item_alone(self):
+        self.item("P1", "Mug", 9.0, 0.9)
+        n, _ = self.run_csv("name,manufacturer_cost\nMug,1.1\nMug,1.5\n")
+        self.assertEqual(n, 0)
+        self.assertEqual(self.get("P1")["manufacturer_cost"], 9.0)
+
+    def test_a_part_id_repeated_is_skipped(self):
+        n, warns = self.run_csv("part_id,name,manufacturer_cost\nP9,Mug,1\nP9,Mug,2\n")
+        self.assertEqual(n, 0)
+        self.assertTrue(all("2 times" in w for w in warns))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)
+
+    def test_a_name_row_cannot_rewrite_what_a_part_id_row_just_wrote(self):
+        n, warns = self.run_csv("part_id,name,manufacturer_cost\nP9,Mug,1\n,Mug,5\n")
+        self.assertEqual(n, 1)
+        self.assertEqual(self.get("P9")["manufacturer_cost"], 1.0)
+        self.assertTrue(any("already changed" in w for w in warns))
+
+    # ── a known part_id, an empty name ──
+    def test_blank_name_with_a_known_part_id_keeps_the_name(self):
+        self.item("P1", "Mug", 1.0, 0.2)
+        n, warns = self.run_csv("part_id,name,manufacturer_cost\nP1,,8\n")
+        self.assertEqual((n, warns), (1, []))
+        r = self.get("P1")
+        self.assertEqual((r["name"], r["manufacturer_cost"]), ("Mug", 8.0))
+
+    def test_blank_name_with_a_new_part_id_is_skipped(self):
+        n, warns = self.run_csv("part_id,name,manufacturer_cost\nP9,,8\n")
+        self.assertEqual(n, 0)
+        self.assertTrue(any("needs a name" in w for w in warns))
+
+    def test_a_row_with_neither_name_nor_part_id_warns(self):
+        n, warns = self.run_csv("part_id,name,manufacturer_cost\n,,8\n,,\n")
+        self.assertEqual(n, 0)
+        self.assertEqual(len(warns), 1)                # the empty row passes silently
+
+    # ── weight ──
+    def test_a_zero_weight_clears_it_and_a_blank_one_keeps_it(self):
+        self.item("P1", "Mug", 1.0, 0.2)
+        self.item("P2", "Bowl", 1.0, 0.2)
+        self.conn.execute("UPDATE items SET net_weight_grams = 300")
+        self.conn.commit()
+        self.run_csv("part_id,name,net_weight_grams\nP1,Mug,0\nP2,Bowl,\n")
+        self.assertIsNone(self.get("P1")["net_weight_grams"])
+        self.assertEqual(self.get("P2")["net_weight_grams"], 300)
+
+    # ── a new part_id next to a same-named component without one ──
+    def test_new_part_id_warns_about_a_same_named_one_without_part_id(self):
+        self.item(None, "Lid", 0.3, 0.0)
+        n, warns = self.run_csv("part_id,name,manufacturer_cost\nL1,Lid,0.3\n")
+        self.assertEqual(n, 1)
+        self.assertTrue(any("without a part_id" in w for w in warns))
 
     def test_export_round_trip_changes_nothing(self):
         self.item("P1", "Mug", 1.0, 0.2, supplier=self.sup)

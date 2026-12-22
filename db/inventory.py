@@ -674,7 +674,8 @@ def get_inventory_overview(cost_map: dict, avg_daily_sales: dict,
                            on_the_way: dict | None = None) -> pd.DataFrame:
     """
     Build the wide-format inventory overview table.
-    cost_map: {asin: landed_cost}
+    cost_map: {asin: unit cost} — the supplier's price, no freight or duty
+      (db.productions.get_unified_unit_cost_map)
     avg_daily_sales: {(asin, marketplace): avg_units_per_day}
     on_the_way: {location: {asin: units}} — shipments on the way that the
       location's report can't list yet (cashflow_module.way_columns), added to
@@ -785,7 +786,7 @@ def get_inventory_overview(cost_map: dict, avg_daily_sales: dict,
     all_avail = fba_cols + awd_cols + ["3PL_UK", "WFS_US", "WH_CN"]
     pivot["total_available"] = pivot[[c for c in all_avail if c in pivot.columns]].sum(axis=1)
 
-    # Value = total units × landed cost
+    # Value = total units × unit cost (factory cost, no freight or duty)
     pivot["value_usd"] = pivot["asin"].map(cost_map).fillna(0) * pivot["total_available"]
 
     # Days of stock per FBA marketplace

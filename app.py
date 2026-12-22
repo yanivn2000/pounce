@@ -2625,6 +2625,8 @@ if _page == "components":
             _imp_n, _imp_warns = import_items_csv(_items_csv)
             st.session_state["items_import_result"] = (_imp_n, _imp_warns)
             st.session_state["items_import_key"] += 1  # resets the uploader
+            st.session_state.pop("item_state", None)     # table shows the imported data
+            st.session_state.pop("item_ed", None)        # (Save All would undo it otherwise)
             st.rerun()
         if st.session_state["items_import_result"] is not None:
             _imp_n, _imp_warns = st.session_state["items_import_result"]
@@ -9669,9 +9671,6 @@ if _page == "stock-value":
             + " A pace measured before a holiday peak overstates the days after it.")
     if not (_svr["rates"]["freight_per_unit"] or _svr["rates"]["duty_pct"]):
         st.warning("Set the freight per unit and the duty % above to see freight and duty.")
-    if _svr["basis"].get("freight_in_cost"):
-        st.warning("Some unit costs already include shipping or customs (Catalog › Products "
-                   "landed cost) — freight and duty here would count them twice for those.")
     for _sv_st in _svr["basis"].get("stale", []):
         st.caption(f"⚠️ {_sv_st['location']} (report of {_sv_st['date']}) is too old to "
                    f"count: {_sv_st['units']:,} units left out. Upload a fresh report in "
@@ -10334,11 +10333,9 @@ if _page == "cash-forecast":
                 _cap = [
                     "📦 **Stock value** at unit cost from Products (BOM manufacturer + service; "
                     "Sellerboard cost where there is none). "
-                    + ("Freight and duty are in it where set. "
-                       if _inv_basis["freight_in_cost"] else
-                       "That is factory cost: freight, duty and inbound fees are not in it — "
-                       "no freight or duty is entered anywhere yet (the Landed ($) in Products "
-                       "adds a flat placeholder, not used here). ")
+                    + "That is factory cost: freight, duty and inbound fees are not in it "
+                    f"({_nav_where('stock-value')} adds freight and duty per shipment; the "
+                    "Landed ($) in Products adds a flat placeholder, not used here). "
                     + "The table shows it at each month's end."
                 ]
                 # Shown parts add up to the shown total (rounded once).

@@ -423,17 +423,20 @@ def import_items_csv(file_obj) -> tuple[int, list[str]]:
     item). A row without one matches by name (case-insensitive) — only when
     exactly one item has that name: with several (most parts are called
     'Ceramic Mug') the row is skipped with a warning rather than updating
-    whichever came first.
+    whichever came first. Rows that would write the same component are all
+    skipped with a warning: a part_id given twice, a name given twice without
+    a part_id, or a row whose item another row of the file already changed.
 
     Updating: an empty cell (or a column the file doesn't have) keeps what the
     item has — a blank cost never wipes a cost to 0, nor a missing supplier
-    the item's supplier. A new item gets 0 costs, type 'other' and USD.
+    the item's supplier, nor a blank name the name. A weight of 0 clears the
+    weight. A new item gets 0 costs, type 'other' and USD, and needs a name.
 
     Expected columns (case-insensitive, spaces→underscores):
       name*, part_id, item_type, supplier_name, manufacturer_cost, service_cost,
       net_weight_grams (or net_width_cm), hst_code_na (or hst_code),
       hst_code_uk, currency, notes
-    (* required)
+    (* required column; a row may leave it empty when its part_id is known)
     Returns (rows_imported, warnings).
     """
     import pandas as pd
@@ -462,64 +465,85 @@ def import_items_csv(file_obj) -> tuple[int, list[str]]:
 
     warnings: list[str] = []
     imported = 0
-    conn = get_conn()
 
-    for _, row in df.iterrows():
-        name = str(row.get("name", "")).strip()
-        if not name or name.lower() == "nan":
+    def _s(row, col):
+        v = str(row.get(col, "")).strip()
+        return v if v and v.lower() != "nan" else None
+
+    # Rows that would write the same component: all skipped (see the docstring)
+    from collections import Counter
+    pid_count = Counter(_s(r, "part_id") for _, r in df.iterrows() if _s(r, "part_id"))
+    name_count = Counter((_s(r, "name") or "").lower() for _, r in df.iterrows()
+                         if not _s(r, "part_id") and _s(r, "name"))
+    written: set[int] = set()
+
+    conn = get_conn()
+    for i, (_, row) in enumerate(df.iterrows()):
+        line = i + 2                           # the file's line (the header is line 1)
+        name = _s(row, "name")
+        part_id_val = _s(row, "part_id")
+        label = f"Row {line} ('{name or part_id_val}')"
+        if not name and not part_id_val:
+            if any(_s(row, c) for c in df.columns):
+                warnings.append(f"Row {line} skipped: it has no name and no part_id.")
+            continue
+        if part_id_val and pid_count[part_id_val] > 1:
+            warnings.append(f"{label} skipped: part_id {part_id_val} is in the file "
+                            f"{pid_count[part_id_val]} times — keep one row for it.")
+            continue
+        if not part_id_val and name_count[name.lower()] > 1:
+            warnings.append(f"{label} skipped: {name_count[name.lower()]} rows of the file "
+                            f"have this name and no part_id — add each one's part_id.")
             continue
 
         def _f(col):
             """A number, or None when the cell is empty / not a number."""
-            v = row.get(col)
-            if v is None or str(v).strip() in ("", "nan"):
+            v = _s(row, col)
+            if v is None:
                 return None
             try:
                 return float(v)
             except (TypeError, ValueError):
-                warnings.append(f"Row '{name}': {col} '{v}' is not a number — left as it was.")
+                warnings.append(f"{label}: {col} '{v}' is not a number — ignored.")
                 return None
-
-        def _s(col):
-            v = str(row.get(col, "")).strip()
-            return v if v and v != "nan" else None
 
         # Resolve supplier — must exist in the closed list
         sup_id = None
-        sup_name_raw = _s("supplier_name")
+        sup_name_raw = _s(row, "supplier_name")
         if sup_name_raw:
             key = sup_name_raw.lower()
             if key in sup_map:
                 sup_id = sup_map[key]
             else:
                 warnings.append(
-                    f"Row '{name}': supplier '{sup_name_raw}' not found. "
-                    f"Valid names: {', '.join(valid_supplier_names)}. Supplier not changed."
+                    f"{label}: supplier '{sup_name_raw}' not found. "
+                    f"Valid names: {', '.join(valid_supplier_names)}. The row's supplier "
+                    f"was ignored."
                 )
 
         weight = _f("net_weight_grams")
-        if not weight:
-            weight = _f("net_width_cm") or None
+        if weight is None:
+            weight = _f("net_width_cm")
+        clear_weight = weight == 0             # 0 clears it (the editor keeps none as empty)
         # None = the cell was empty: keep the item's value (or the default for a new one)
         given = {
-            "part_id":           _s("part_id"),
+            "part_id":           part_id_val,
             "name":              name,
-            "item_type":         _s("item_type"),
+            "item_type":         _s(row, "item_type"),
             "supplier_id":       sup_id,
             "manufacturer_cost": _f("manufacturer_cost"),
             "service_cost":      _f("service_cost"),
-            "net_weight_grams":  weight,
-            "hst_code_na":       _s("hst_code_na") or _s("hst_code"),
-            "hst_code_uk":       _s("hst_code_uk"),
-            "currency":          _s("currency"),
-            "notes":             _s("notes"),
+            "net_weight_grams":  None if clear_weight else weight,
+            "hst_code_na":       _s(row, "hst_code_na") or _s(row, "hst_code"),
+            "hst_code_uk":       _s(row, "hst_code_uk"),
+            "currency":          _s(row, "currency"),
+            "notes":             _s(row, "notes"),
         }
 
         try:
             # Lookup: part_id only when given (not found → a new item — different
             # part_ids are different items even if they share a name); else the
             # name, and only if exactly one item has it.
-            part_id_val = given["part_id"]
             if part_id_val:
                 found = conn.execute(
                     "SELECT * FROM items WHERE part_id=?", (part_id_val,)
@@ -530,25 +554,41 @@ def import_items_csv(file_obj) -> tuple[int, list[str]]:
                 ).fetchall()
                 if len(found) > 1:
                     warnings.append(
-                        f"Row '{name}' skipped: {len(found)} components have this name — "
+                        f"{label} skipped: {len(found)} components have this name — "
                         f"add its part_id to say which one."
                     )
                     continue
             existing = dict(found[0]) if found else None
+            if existing and existing["id"] in written:
+                warnings.append(f"{label} skipped: another row of this file already "
+                                f"changed this component.")
+                continue
+            if not existing and not name:
+                warnings.append(f"{label} skipped: part_id {part_id_val} is not a component "
+                                f"yet, and a new one needs a name.")
+                continue
 
             if existing:
                 data = {k: (v if v is not None else existing.get(k)) for k, v in given.items()}
-                data["name"] = name
+                if clear_weight:
+                    data["net_weight_grams"] = None
             else:
                 data = dict(given)
                 data["item_type"] = data["item_type"] or "other"
                 data["currency"] = data["currency"] or "USD"
                 data["manufacturer_cost"] = data["manufacturer_cost"] or 0.0
                 data["service_cost"] = data["service_cost"] or 0.0
-            upsert_item(data, item_id=existing["id"] if existing else None)
+                if part_id_val and conn.execute(
+                        "SELECT 1 FROM items WHERE LOWER(TRIM(name))=LOWER(?) AND "
+                        "(part_id IS NULL OR TRIM(part_id)='')", (name,)).fetchone():
+                    warnings.append(f"{label}: added as a new component — a '{name}' "
+                                    f"without a part_id is still there (give it its part_id "
+                                    f"in the table if this row was meant for it).")
+            item_id = upsert_item(data, item_id=existing["id"] if existing else None)
+            written.add(item_id)
             imported += 1
         except Exception as e:
-            warnings.append(f"Row '{name}' skipped: {e}")
+            warnings.append(f"{label} skipped: {e}")
 
     conn.close()
     return imported, warnings

@@ -1152,7 +1152,7 @@ def get_inventory_value_basis(conn) -> dict:
            "stale": [], "incoming": [], "incoming_value": 0.0, "incoming_units_by_asin": {},
            "draft_value": 0.0, "transit_value": 0.0,
            "reserved": {"units": 0, "value": 0.0}, "by_location_parts": {},
-           "pairs_aligned": [], "pair_gaps": [], "freight_in_cost": False,
+           "pairs_aligned": [], "pair_gaps": [],
            "ca_without_us": ca_report_without_us(conn)}
 
     every, days_of = _report_rows(conn)
@@ -1255,15 +1255,6 @@ def get_inventory_value_basis(conn) -> dict:
     if "FBA_CA" not in counted and "FBA_US" in counted and "FBA_CA" in latest:
         out["ca_copies"] = [a for a in out["ca_copies"] if not own_stock_possible(
             ca_ship, a, latest["FBA_CA"], counted["FBA_US"]["date"])]
-
-    try:
-        from products import get_cost_map_db
-        held = set(out["units_by_asin"])
-        out["freight_in_cost"] = any(
-            (e.get("shipping_cost") or 0) + (e.get("customs_cost") or 0) > 0
-            for a, e in get_cost_map_db().items() if str(a).upper() in held)
-    except Exception:
-        pass
 
     # ── Incoming: drafts + shipments on the way ───────────────────────────────
     def inbound(loc: str, day: str, a: str) -> float:
