@@ -9713,11 +9713,13 @@ if _page == "stock-value":
     # ── Shipments: tick what is paid, enter the actual bills ──
     st.subheader("Shipments — what is paid, and the actual bills")
     st.caption(
-        "Enter a shipment's actual freight and duty ($, the whole shipment) once the bill "
-        "is known or paid: it replaces the rate above for that shipment and is shared over "
-        "the units it shipped (duty by product value), so the units still held carry their "
-        "share. Entering an amount ticks it paid; clear the amount to go back to the rate. "
-        "🇨🇦 Canada has no duty of its own — it is in the freight.")
+        "**Freight bill / Duty bill** = what the shipment really cost (the whole shipment, "
+        "$): type it in from the forwarder's bill or Amazon's AGL charge. **An empty box "
+        "means no bill entered yet** — the value then uses an estimate from the rates above, "
+        "shown in grey (“est.”). A bill is shared over the units the shipment brought (duty "
+        "by product value), so only the units still held carry their share. Entering an "
+        "amount ticks it paid; empty the box to go back to the estimate. 🇨🇦 Canada has no "
+        "duty of its own — it is in the freight.")
     _sv_kind = {"received": "🟢 Received", "on_the_way": "🚢 On the way", "draft": "📝 Draft"}
     _sv_ships = _svr["shipments"]
     if not _sv_ships:
@@ -9736,7 +9738,7 @@ if _page == "stock-value":
         _sv_w = [3.2, 1.6, 1.3, 1.1, 0.9, 1.6, 0.9, 1.6, 1.5]
         for _c, _h in zip(st.columns(_sv_w), (
                 "Shipment", "Status", "Shipped", "Units shipped", "Freight paid",
-                "Freight, actual ($)", "Duty paid", "Duty, actual ($)", "In the value now")):
+                "Freight bill ($)", "Duty paid", "Duty bill ($)", "In the value now")):
             _c.markdown(f"**{_h}**")
         for _s in _sv_ships:
             _c = st.columns(_sv_w)
@@ -9758,16 +9760,26 @@ if _page == "stock-value":
                                args=(_s["id"], f"{_which}_paid", _k))
                 _ak = f"sv_{_which}_actual_{_s['id']}"
                 _av = _s[f"{_which}_actual"]
+                # No bill yet: the box shows the estimate the value uses instead.
+                _est = (_s["units_shipped"] * _svr["rates"]["freight_per_unit"]
+                        if _which == "freight"
+                        else _s["value_shipped"] * _svr["rates"]["duty_pct"] / 100)
                 st.session_state[_ak] = None if _av is None else float(_av)
                 # value=None: the box can be emptied (None = back to the rate); without
                 # it an emptied box comes back as 0.0 and would save a $0 bill.
                 _acol.number_input(
-                    f"{_lbl}, actual ($) — {_s['name']}", value=None, min_value=0.0, step=100.0,
+                    f"{_lbl} bill ($) — {_s['name']}", value=None, min_value=0.0, step=100.0,
                     format="%.2f", key=_ak, label_visibility="collapsed",
-                    placeholder="rate", on_change=_sv_actual, args=(_s["id"], _which, _ak))
+                    placeholder=f"est. {_est:,.0f}", on_change=_sv_actual,
+                    args=(_s["id"], _which, _ak))
+            _sv_src = lambda b: "the bill" if b == "actual" else (
+                "in the freight" if b == "in freight" else "the estimate")
             _c[8].markdown(f"${_s['freight'] + _s['duty']:,.2f}" if _s["units"] else "—",
-                           help=f"Freight ${_s['freight']:,.2f} + duty ${_s['duty']:,.2f} on "
-                                f"the {_s['units']:,} units of this shipment still held.")
+                           help=(f"Freight ${_s['freight']:,.2f} ({_sv_src(_s['freight_basis'])})"
+                                 f" + duty ${_s['duty']:,.2f} ({_sv_src(_s['duty_basis'])}) on "
+                                 f"the {_s['units']:,} units of this shipment still held. Only "
+                                 f"paid (ticked) amounts count."
+                                 if _s["units"] else "None of this shipment's units are held."))
     _sv_f = _svr["factory"]
     if _sv_f["units"]:
         st.caption(
