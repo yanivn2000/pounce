@@ -9748,6 +9748,8 @@ if _page == "stock-value":
         "SELECT UPPER(asin), MAX(sku), MAX(name) FROM products_catalog "
         "WHERE COALESCE(asin, '') <> '' GROUP BY UPPER(asin)").fetchall()}
     _sv_conn.close()
+    _sv_rate_f = _svr["rates"]["freight_per_unit"]
+    _sv_rate_d = _svr["rates"]["duty_pct"]
     _sv_pdf = pd.DataFrame([{
         "ASIN": a,
         "SKU": _sv_names.get(a, ("", ""))[0],
@@ -9755,7 +9757,11 @@ if _page == "stock-value":
         "Units": int(r["units"]),
         "Unit cost ($)": round(r["unit_cost"], 4),
         "Products ($)": round(r["products"], 2),
+        "Freight paid (units)": int(r["freight_paid_units"]),
+        "Freight not paid (units)": int(r["freight_unpaid_units"]),
         "Freight ($)": round(r["freight"], 2),
+        "Duty paid (units)": int(r["duty_paid_units"]),
+        "Duty not paid (units)": int(r["duty_unpaid_units"]),
         "Duty ($)": round(r["duty"], 2),
         "Total ($)": round(r["products"] + r["freight"] + r["duty"], 2),
     } for a, r in _svr["by_asin"].items() if r["units"] > 0])
@@ -9763,17 +9769,69 @@ if _page == "stock-value":
         st.caption("No stock held.")
     else:
         _sv_pdf = _sv_pdf.sort_values("Total ($)", ascending=False)
+        _sv_units_cfg = {c: st.column_config.NumberColumn(format="%d") for c in (
+            "Units", "Freight paid (units)", "Freight not paid (units)",
+            "Duty paid (units)", "Duty not paid (units)")}
+        _sv_money_cfg = {c: st.column_config.NumberColumn(format="$%.2f") for c in (
+            "Products ($)", "Freight ($)", "Duty ($)", "Total ($)")}
         st.dataframe(_sv_pdf, hide_index=True, use_container_width=True, column_config={
-            "Units": st.column_config.NumberColumn(format="%d"),
+            **_sv_units_cfg, **_sv_money_cfg,
             "Unit cost ($)": st.column_config.NumberColumn(format="$%.4f"),
-            "Products ($)": st.column_config.NumberColumn(format="$%.2f"),
-            "Freight ($)": st.column_config.NumberColumn(format="$%.2f"),
-            "Duty ($)": st.column_config.NumberColumn(format="$%.2f"),
-            "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
         })
+        _sv_fpu = int(_sv_pdf["Freight paid (units)"].sum())
+        _sv_dpp = sum(r["duty_paid_products"] for r in _svr["by_asin"].values())
+        st.caption(
+            f"Check: Freight = freight-paid units × ${_sv_rate_f:,.2f} "
+            f"({_sv_fpu:,} × ${_sv_rate_f:,.2f} = ${_sv_fpu * _sv_rate_f:,.2f}). "
+            f"Duty = {_sv_rate_d:g}% of the duty-paid units' product value "
+            f"({_sv_rate_d:g}% × ${_sv_dpp:,.2f} = ${_sv_dpp * _sv_rate_d / 100:,.2f}). "
+            f"Paid + not paid = Units, for freight and for duty. Where each product's units "
+            f"come from: the table below.")
         st.download_button("⬇️ Download CSV", _sv_pdf.to_csv(index=False).encode("utf-8"),
                            file_name=f"stock_value_{_svr['as_of']}.csv", mime="text/csv",
                            key="sv_csv")
+
+        # ── By product and shipment: the parts each product row adds up ──
+        _sv_kind_txt = {"received": "🟢 Received", "on_the_way": "🚢 On the way",
+                        "draft": "📝 Draft", "unshipped": "🏭 Not shipped",
+                        "earlier": "🟢 Older stock"}
+        _sv_yn = lambda b: "✅" if b else "❌"
+        _sv_parts = pd.DataFrame([{
+            "SKU": _sv_names.get(a, ("", ""))[0],
+            "Product": _sv_names.get(a, ("", ""))[1],
+            "Counted as from": p["source"],
+            "Status": _sv_kind_txt.get(p["kind"], p["kind"]),
+            "Units": int(p["units"]),
+            "Freight paid": _sv_yn(p["freight_paid"]),
+            "Duty paid": _sv_yn(p["duty_paid"]),
+            "Products ($)": round(p["products"], 2),
+            "Freight ($)": round(p["freight"], 2),
+            "Duty ($)": round(p["duty"], 2),
+            "_total": r["products"] + r["freight"] + r["duty"],
+        } for a, r in _svr["by_asin"].items() if r["units"] > 0
+            for p in r["parts"] if p["units"] > 0])
+        with st.expander(f"🔎 By product and shipment — {len(_sv_parts):,} rows: where each "
+                         f"product's units are counted from"):
+            st.caption(
+                "Each product row above is the sum of its rows here. The stock reports count "
+                "a product's units, not which shipment they came from, so they are assigned "
+                "in this order: shipments not received yet (in full), stock never shipped, "
+                "received shipments from the newest back (up to what each shipment brought), "
+                "and what is left to older shipments (paid). A row names the shipment the "
+                "units are counted against, not where they are now; among received "
+                "shipments that are all paid, which one is named changes no number.")
+            _sv_parts = _sv_parts.sort_values(["_total", "SKU"], ascending=[False, True]) \
+                .drop(columns="_total")
+            st.dataframe(_sv_parts, hide_index=True, use_container_width=True, column_config={
+                "Units": st.column_config.NumberColumn(format="%d"),
+                "Products ($)": st.column_config.NumberColumn(format="$%.2f"),
+                "Freight ($)": st.column_config.NumberColumn(format="$%.2f"),
+                "Duty ($)": st.column_config.NumberColumn(format="$%.2f"),
+            })
+            st.download_button("⬇️ Download CSV (by product and shipment)",
+                               _sv_parts.to_csv(index=False).encode("utf-8"),
+                               file_name=f"stock_value_by_shipment_{_svr['as_of']}.csv",
+                               mime="text/csv", key="sv_parts_csv")
     if _sv_f["by_sku"]:
         with st.expander(f"🏭 At the factory — {len(_sv_f['by_sku'])} products"):
             st.dataframe(pd.DataFrame([{

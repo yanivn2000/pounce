@@ -39,6 +39,9 @@ from .database import get_conn
 # Counted stock that was never shipped: no freight or duty.
 UNSHIPPED_LOCATIONS = ("PRODUCTION", "WH_CN", "AWD_CN")
 UNSHIPPED_NAME = "Not shipped yet (China / factory stock)"
+# A product's stock beyond what the listed shipments hold: from shipments
+# before those listed (or not entered), all paid.
+EARLIER_NAME = "Older stock (earlier shipments, paid)"
 
 FREIGHT_KEY = "stock_value_freight_per_unit"
 DUTY_KEY = "stock_value_duty_pct"
@@ -196,7 +199,13 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
       unshipped: the same for stock never shipped (UNSHIPPED_LOCATIONS),
       by_status: [{freight_paid, duty_paid, units, products, freight, duty,
                    shipments: [{name, units}], earlier_units}]  paid first,
-      by_asin:   {asin: {units, unit_cost, products, freight, duty}},
+      by_asin:   {asin: {units, unit_cost, products, freight, duty,
+                         freight_paid_units, freight_unpaid_units, duty_paid_units,
+                         duty_unpaid_units, duty_paid_products,
+                         parts: [{source, kind, units, freight_paid, duty_paid,
+                                  products, freight, duty}]}}
+                 — parts = where the product's units are counted from (kind: a
+                 shipment's kind, 'unshipped' or 'earlier'),
       factory:   {units, products, by_sku: [{sku, name, units, unit_cost, products}]},
       projection: None for today, else {to, days, sold, short, short_by_asin} (units),
       now:       the stock_now result to today (for its notes), basis
@@ -266,36 +275,46 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
 
     by_asin: dict[str, dict] = {}
 
-    def add(a, units, f_paid, d_paid) -> tuple[float, float, float]:
+    def add(a, units, f_paid, d_paid, source, kind) -> tuple[float, float, float]:
         p = units * uc(a)
         f = units * fr if f_paid else 0.0
         d = p * dp if d_paid else 0.0
         r = by_asin.setdefault(a, {"units": 0, "unit_cost": uc(a), "products": 0.0,
-                                   "freight": 0.0, "duty": 0.0})
+                                   "freight": 0.0, "duty": 0.0,
+                                   "freight_paid_units": 0, "freight_unpaid_units": 0,
+                                   "duty_paid_units": 0, "duty_unpaid_units": 0,
+                                   "duty_paid_products": 0.0, "parts": []})
         r["units"] += units
         r["products"] += p
         r["freight"] += f
         r["duty"] += d
+        r["freight_paid_units" if f_paid else "freight_unpaid_units"] += units
+        r["duty_paid_units" if d_paid else "duty_unpaid_units"] += units
+        if d_paid:
+            r["duty_paid_products"] += p
+        r["parts"].append({"source": source, "kind": kind, "units": units,
+                           "freight_paid": bool(f_paid), "duty_paid": bool(d_paid),
+                           "products": p, "freight": f, "duty": d})
         return p, f, d
 
     for s in ships:
         s["units"], s["products"], s["freight"], s["duty"] = 0, 0.0, 0.0, 0.0
         for a, u in s["held"].items():
-            p, f, d = add(a, u, s["freight_paid"], s["duty_paid"])
+            p, f, d = add(a, u, s["freight_paid"], s["duty_paid"], s["name"], s["kind"])
             s["units"] += u
             s["products"] += p
             s["freight"] += f
             s["duty"] += d
     e = {"units": 0, "products": 0.0, "freight": 0.0, "duty": 0.0, "by_asin": earlier}
     for a, u in earlier.items():
-        p, f, d = add(a, u, True, True)
+        p, f, d = add(a, u, True, True, EARLIER_NAME, "earlier")
         e["units"] += u
         e["products"] += p
         e["freight"] += f
         e["duty"] += d
     ns = {"units": 0, "products": 0.0, "freight": 0.0, "duty": 0.0, "by_asin": unshipped}
     for a, u in unshipped.items():
-        p, _, _ = add(a, u, False, False)
+        p, _, _ = add(a, u, False, False, UNSHIPPED_NAME, "unshipped")
         ns["units"] += u
         ns["products"] += p
 

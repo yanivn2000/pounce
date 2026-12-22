@@ -89,6 +89,29 @@ class StockValue(Base):
         self.assertEqual(unpaid["units"], 65)
         self.assertIn({"name": sv.UNSHIPPED_NAME, "units": 25}, unpaid["shipments"])
 
+    def test_each_product_splits_paid_from_not_paid_units_and_lists_its_parts(self):
+        sv.set_paid(self.new, freight_paid=True)           # freight paid, duty not
+        b = basis(fba_us=95)
+        b["units_by_location"]["WH_CN"] = {"A1": 25}
+        r = self.value(now({"A1": 160}), b=b)               # 40 new + 25 never shipped + 95 old
+        a = r["by_asin"]["A1"]
+        self.assertEqual((a["freight_paid_units"], a["freight_unpaid_units"]), (135, 25))
+        self.assertEqual((a["duty_paid_units"], a["duty_unpaid_units"]), (95, 65))
+        self.assertAlmostEqual(a["freight"], a["freight_paid_units"] * 0.4)
+        self.assertAlmostEqual(a["duty_paid_products"], 95 * 2.0)
+        self.assertAlmostEqual(a["duty"], a["duty_paid_products"] * 0.20)
+        parts = {p["source"]: (p["kind"], p["units"], p["freight_paid"], p["duty_paid"])
+                 for p in a["parts"]}
+        self.assertEqual(parts, {"new": ("on_the_way", 40, True, False),
+                                 "old": ("received", 95, True, True),
+                                 sv.UNSHIPPED_NAME: ("unshipped", 25, False, False)})
+        for k in ("units", "products", "freight", "duty"):     # the parts add up to the row
+            self.assertAlmostEqual(sum(p[k] for p in a["parts"]), a[k])
+        r = self.value(now({"A1": 160}))                    # + 20 older stock, paid
+        self.assertIn({"source": sv.EARLIER_NAME, "kind": "earlier", "units": 20,
+                       "freight_paid": True, "duty_paid": True, "products": 40.0,
+                       "freight": 20 * 0.4, "duty": 40.0 * 0.20}, r["by_asin"]["A1"]["parts"])
+
     def test_sales_come_off_the_older_shipments(self):
         r = self.value(now({"A1": 50}))
         self.assertEqual(self.ship(r, self.new)["units"], 40)
