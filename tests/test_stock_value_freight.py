@@ -66,6 +66,29 @@ class StockValue(Base):
         self.assertAlmostEqual(r["duty"], 120 * 2.0 * 0.20)
         self.assertAlmostEqual(self.ship(r, self.new)["freight"], 0.0)
 
+    def test_a_newer_received_shipment_never_takes_one_on_the_way(self):
+        fast = self.shipment("fast", "US", f"{Y}-03-02", {"S1": 5}, status="shipped",
+                             shipped=f"{Y}-03-08", received=f"{Y}-03-09 09:00:00")
+        sv.set_paid(fast, freight_paid=True, duty_paid=True)
+        r = self.value(now({"A1": 70}))
+        self.assertEqual(self.ship(r, self.new)["units"], 40)    # on the way: in full
+        self.assertEqual(self.ship(r, fast)["units"], 30)
+        self.assertEqual(self.ship(r, self.old)["units"], 0)
+        self.assertAlmostEqual(r["freight"], 30 * 0.4)
+
+    def test_stock_never_shipped_has_no_freight_or_duty(self):
+        b = basis(fba_us=95)
+        b["units_by_location"]["WH_CN"] = {"A1": 25}
+        r = self.value(now({"A1": 160}), b=b)
+        self.assertEqual(r["unshipped"]["units"], 25)
+        self.assertEqual(self.ship(r, self.new)["units"], 40)
+        self.assertEqual(self.ship(r, self.old)["units"], 95)
+        self.assertEqual(r["earlier"]["units"], 0)
+        self.assertAlmostEqual(r["freight"], 95 * 0.4)
+        unpaid = [g for g in r["by_status"] if not g["freight_paid"]][0]
+        self.assertEqual(unpaid["units"], 65)
+        self.assertIn({"name": sv.UNSHIPPED_NAME, "units": 25}, unpaid["shipments"])
+
     def test_sales_come_off_the_older_shipments(self):
         r = self.value(now({"A1": 50}))
         self.assertEqual(self.ship(r, self.new)["units"], 40)

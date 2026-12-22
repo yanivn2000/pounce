@@ -20,11 +20,12 @@ stock (it reaches FBA later) nor units of shipments not received yet; what
 can't sell is 'short' (would run out).
 
 Paid or not: the stock reports count units per product, not per shipment, so
-which units are paid for is worked out per product: the units held go to the
-shipments carrying it, newest first (drafts, then by the day shipped), each up
-to its own units — a shipment not received yet is held in full, a received
-one's units are the last of the product to sell. What is left — stock from
-before the shipments listed — counts as freight and duty paid. by_status sums
+which units are paid for is worked out per product. The units held go, each up
+to its own units: first to shipments not received yet (drafts, on the way —
+held in full), then to stock never shipped (UNSHIPPED_LOCATIONS: no freight or
+duty), then to received shipments, newest first (a received shipment's units
+are the last of the product to sell). What is left — stock from before the
+shipments listed — counts as freight and duty paid. by_status sums
 the stock by (freight paid, duty paid); the split between paid shipments
 doesn't change the amounts.
 
@@ -34,6 +35,10 @@ is shown on its own: not shipped, so no freight or duty.
 from __future__ import annotations
 
 from .database import get_conn
+
+# Counted stock that was never shipped: no freight or duty.
+UNSHIPPED_LOCATIONS = ("PRODUCTION", "WH_CN", "AWD_CN")
+UNSHIPPED_NAME = "Not shipped yet (China / factory stock)"
 
 FREIGHT_KEY = "stock_value_freight_per_unit"
 DUTY_KEY = "stock_value_duty_pct"
@@ -115,8 +120,10 @@ def _shipments(conn) -> list[dict]:
             "by_asin": {}})
         if asin and units:
             s["by_asin"][asin] = s["by_asin"].get(asin, 0) + int(units)
+    # Not received first (they are held in full), then received ones newest first.
     return sorted(out.values(),
-                  key=lambda s: (s["kind"] == "draft", s["date"], s["id"]), reverse=True)
+                  key=lambda s: (s["kind"] != "received", s["received"] or "", s["date"], s["id"]),
+                  reverse=True)
 
 
 def _project(basis: dict, now: dict, ships: list, held: dict, days: int, today) -> dict:
@@ -186,6 +193,7 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
       as_of, rates, products, freight, duty, units,
       shipments: [shipment dict + held {asin: units}, units, products, freight, duty],
       earlier:   {units, products, freight, duty, by_asin}  (before the shipments listed),
+      unshipped: the same for stock never shipped (UNSHIPPED_LOCATIONS),
       by_status: [{freight_paid, duty_paid, units, products, freight, duty,
                    shipments: [{name, units}], earlier_units}]  paid first,
       by_asin:   {asin: {units, unit_cost, products, freight, duty}},
@@ -228,16 +236,31 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
 
     for s in ships:
         s["held"] = {}
+    unshipped_at: dict[str, int] = {}
+    for loc in UNSHIPPED_LOCATIONS:
+        for a, u in ((basis.get("units_by_location") or {}).get(loc) or {}).items():
+            unshipped_at[a] = unshipped_at.get(a, 0) + int(u)
+    pending = [s for s in ships if s["kind"] != "received"]
+    received = [s for s in ships if s["kind"] == "received"]
+    unshipped: dict[str, int] = {}
     earlier: dict[str, int] = {}
+
+    def take_into(s, a, left) -> int:
+        take = min(left, s["by_asin"].get(a, 0))
+        if take > 0:
+            s["held"][a] = take
+        return left - max(take, 0)
+
     for a, units in held.items():
         left = int(units)
-        for s in ships:
-            if left <= 0:
-                break
-            take = min(left, s["by_asin"].get(a, 0))
-            if take > 0:
-                s["held"][a] = take
-                left -= take
+        for s in pending:
+            left = take_into(s, a, left) if left > 0 else left
+        take = min(left, unshipped_at.get(a, 0))
+        if take > 0:
+            unshipped[a] = take
+            left -= take
+        for s in received:
+            left = take_into(s, a, left) if left > 0 else left
         if left > 0:
             earlier[a] = left
 
@@ -270,12 +293,18 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
         e["products"] += p
         e["freight"] += f
         e["duty"] += d
+    ns = {"units": 0, "products": 0.0, "freight": 0.0, "duty": 0.0, "by_asin": unshipped}
+    for a, u in unshipped.items():
+        p, _, _ = add(a, u, False, False)
+        ns["units"] += u
+        ns["products"] += p
 
     # Stock by payment status: (freight paid, duty paid) → amounts, and the
     # shipments in it (the earlier stock has none).
     groups: dict[tuple, dict] = {}
     for key, name, part in ([((s["freight_paid"], s["duty_paid"]), s["name"], s)
                              for s in ships if s["units"]]
+                            + ([((False, False), UNSHIPPED_NAME, ns)] if ns["units"] else [])
                             + ([((True, True), None, e)] if e["units"] else [])):
         g = groups.setdefault(key, {"freight_paid": key[0], "duty_paid": key[1], "units": 0,
                                     "products": 0.0, "freight": 0.0, "duty": 0.0,
@@ -304,6 +333,6 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
     return {"as_of": day.isoformat(),
             "rates": rates, "units": int(tot("units")), "products": tot("products"),
             "freight": tot("freight"), "duty": tot("duty"),
-            "shipments": ships, "earlier": e, "by_status": by_status,
+            "shipments": ships, "earlier": e, "unshipped": ns, "by_status": by_status,
             "by_asin": by_asin, "factory": factory,
             "projection": projection, "now": now, "basis": basis}

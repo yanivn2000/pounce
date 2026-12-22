@@ -4706,16 +4706,18 @@ div:has(#ship-list-nav-marker) ~ div button {
                         mark_received(_sid)
                         st.rerun()
                 # Freight / duty paid → Finance › Stock value counts them.
-                _was_f, _was_d = bool(sel_ship.get("freight_paid")), bool(sel_ship.get("duty_paid"))
+                # Each box saves its own flag (callback); each run shows what is saved.
+                from db.stock_value import set_paid as _set_paid
+
+                def _ship_tick(_id, _which, _key):
+                    _set_paid(_id, **{_which: bool(st.session_state[_key])})
                 _pc1, _pc2, _ = st.columns([2, 2, 6])
-                with _pc1:
-                    _now_f = st.checkbox("Freight paid", value=_was_f, key=f"ship_fp_{_ctx}_{_sid}")
-                with _pc2:
-                    _now_d = st.checkbox("Duty paid", value=_was_d, key=f"ship_dp_{_ctx}_{_sid}")
-                if (_now_f, _now_d) != (_was_f, _was_d):
-                    from db.stock_value import set_paid as _set_paid
-                    _set_paid(_sid, freight_paid=_now_f, duty_paid=_now_d)
-                    st.rerun()
+                for _pcol, _which, _lbl in ((_pc1, "freight_paid", "Freight paid"),
+                                            (_pc2, "duty_paid", "Duty paid")):
+                    _pk = f"ship_{_which}_{_ctx}_{_sid}"
+                    st.session_state[_pk] = bool(sel_ship.get(_which))
+                    _pcol.checkbox(_lbl, key=_pk, on_change=_ship_tick,
+                                   args=(_sid, _which, _pk))
                 st.caption(f"Freight and duty of the units still held count in "
                            f"{_nav_where('stock-value')} once ticked.")
 
@@ -9583,19 +9585,21 @@ if _page == "stock-value":
             format_func=lambda d: f"Last {d} days",
             help="Days not imported yet, and the days of a projection, sell at the "
                  "average daily sales of these days.")
+    # The saved rates are what the inputs show; an edit saves through its callback.
+    def _sv_save_rates():
+        _sv.set_rates(st.session_state["sv_fr"], st.session_state["sv_du"])
+    st.session_state["sv_fr"] = float(_sv_rates["freight_per_unit"])
+    st.session_state["sv_du"] = min(500.0, float(_sv_rates["duty_pct"]))
     with _svc3:
-        _sv_fr = st.number_input(
-            "Freight per unit ($)", min_value=0.0, step=0.05, format="%.2f",
-            value=float(_sv_rates["freight_per_unit"]), key="sv_fr",
+        st.number_input(
+            "Freight per unit ($)", min_value=0.0, step=0.05, format="%.2f", key="sv_fr",
+            on_change=_sv_save_rates,
             help="Counted on units whose shipment's freight is paid.")
     with _svc4:
-        _sv_du = st.number_input(
+        st.number_input(
             "Duty (% of product value)", min_value=0.0, max_value=500.0, step=1.0,
-            format="%.1f", value=float(_sv_rates["duty_pct"]), key="sv_du",
+            format="%.1f", key="sv_du", on_change=_sv_save_rates,
             help="Counted on the product value of units whose shipment's duty is paid.")
-    if (round(_sv_fr, 4), round(_sv_du, 4)) != (round(_sv_rates["freight_per_unit"], 4),
-                                               round(_sv_rates["duty_pct"], 4)):
-        _sv.set_rates(_sv_fr, _sv_du)
 
     _svr = _sv.stock_value(as_of=_sv_day, lookback_days=int(_sv_look))
     _sv_total = _svr["products"] + _svr["freight"] + _svr["duty"]
@@ -9665,47 +9669,39 @@ if _page == "stock-value":
     st.caption(
         "The stock reports count units per product, not per shipment. So per product: a "
         "shipment not paid is counted in full while it is on the way (its units can't sell "
-        "before they land); once received, its units are the last of that product to sell. "
-        "All other stock of the product is from shipments that are paid, or older.")
+        "before they land); stock never shipped (China / factory) has no freight or duty; "
+        "a received shipment's units are the last of that product to sell. All other stock "
+        "of the product is from shipments that are paid, or older.")
 
     # ── Shipments: tick what is paid ──
     st.subheader("Shipments — tick what is paid")
     _sv_kind = {"received": "🟢 Received", "on_the_way": "🚢 On the way", "draft": "📝 Draft"}
     _sv_ships = _svr["shipments"]
-    _sv_df = pd.DataFrame([{
-        "_id": s["id"],
-        "Shipment": s["name"],
-        "Status": _sv_kind.get(s["kind"], s["kind"]),
-        "Shipped": s["date"] if s["kind"] != "draft" else "",
-        "Units shipped": int(sum(s["by_asin"].values())),
-        "Freight paid": bool(s["freight_paid"]),
-        "Duty paid": bool(s["duty_paid"]),
-    } for s in _sv_ships])
-    if _sv_df.empty:
+    if not _sv_ships:
         st.caption("No shipments yet.")
     else:
-        _sv_key = "sv_paid_" + "".join(
-            f"{s['id']}{int(s['freight_paid'])}{int(s['duty_paid'])}" for s in _sv_ships)
-        _sv_ed = st.data_editor(
-            _sv_df, key=_sv_key, hide_index=True, use_container_width=True,
-            column_order=[c for c in _sv_df.columns if c != "_id"],
-            disabled=[c for c in _sv_df.columns if c not in ("Freight paid", "Duty paid")],
-            column_config={
-                "Units shipped": st.column_config.NumberColumn(format="%d"),
-                "Freight paid": st.column_config.CheckboxColumn(
-                    help="Tick when this shipment's freight is paid."),
-                "Duty paid": st.column_config.CheckboxColumn(
-                    help="Tick when this shipment's customs duty is paid."),
-            })
-        _sv_changed = False
-        for (_, _o), (_, _n) in zip(_sv_df.iterrows(), _sv_ed.iterrows()):
-            _f = bool(_n["Freight paid"]) if bool(_n["Freight paid"]) != bool(_o["Freight paid"]) else None
-            _d = bool(_n["Duty paid"]) if bool(_n["Duty paid"]) != bool(_o["Duty paid"]) else None
-            if _f is not None or _d is not None:
-                _sv.set_paid(int(_o["_id"]), freight_paid=_f, duty_paid=_d)
-                _sv_changed = True
-        if _sv_changed:
-            st.rerun()
+        # One checkbox per shipment and flag: an edit saves that flag only
+        # (callback); each run shows what is saved.
+        def _sv_tick(_sid, _which, _key):
+            _sv.set_paid(_sid, **{_which: bool(st.session_state[_key])})
+        _sv_md = lambda t: str(t or "").replace("\\", "\\\\").replace("*", "\\*") \
+            .replace("_", "\\_").replace("`", "\\`")
+        _sv_w = [4, 2, 1.6, 1.6, 1.3, 1.3]
+        for _c, _h in zip(st.columns(_sv_w), ("Shipment", "Status", "Shipped", "Units shipped",
+                                              "Freight paid", "Duty paid")):
+            _c.markdown(f"**{_h}**")
+        for _s in _sv_ships:
+            _c = st.columns(_sv_w)
+            _c[0].markdown(_sv_md(_s["name"]))
+            _c[1].markdown(_sv_kind.get(_s["kind"], _s["kind"]))
+            _c[2].markdown(_s["date"] if _s["kind"] != "draft" else "")
+            _c[3].markdown(f"{int(sum(_s['by_asin'].values())):,}")
+            for _col, _which, _lbl in ((_c[4], "freight_paid", "Freight paid"),
+                                       (_c[5], "duty_paid", "Duty paid")):
+                _k = f"sv_{_which}_{_s['id']}"
+                st.session_state[_k] = bool(_s[_which])
+                _col.checkbox(f"{_lbl} — {_s['name']}", key=_k, label_visibility="collapsed",
+                              on_change=_sv_tick, args=(_s["id"], _which, _k))
     _sv_f = _svr["factory"]
     if _sv_f["units"]:
         st.caption(
