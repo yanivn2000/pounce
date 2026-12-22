@@ -362,6 +362,30 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
     }
 
 
+# Stock that never sells on Amazon (Walmart's WFS): part of the stock value,
+# but no cover for Amazon sales — and Walmart's own sales aren't imported.
+NOT_FOR_AMAZON = ("WFS_US",)
+
+
+def amazon_basis(basis: dict) -> dict:
+    """basis with NOT_FOR_AMAZON locations' units taken out of units_by_asin:
+    the stock that can cover Amazon sales (the runway's). The basis itself is
+    left as it is."""
+    off = [basis.get("units_by_location", {}).get(loc) for loc in NOT_FOR_AMAZON]
+    off = [o for o in off if o]
+    if not off:
+        return basis
+    units = dict(basis["units_by_asin"])
+    for by_asin in off:
+        for a, u in by_asin.items():
+            left = units.get(a, 0) - u
+            if left > 0:
+                units[a] = left
+            else:
+                units.pop(a, None)
+    return {**basis, "units_by_asin": units}
+
+
 def stock_value_now(basis: dict, conn=None, lookback_days: int = 30) -> dict:
     """The Cash forecast's stock value brought up to today the way stock_now
     brings the units (what sold since each report's day; the days not imported
@@ -387,8 +411,9 @@ def build_occasion_runway(lead_days: int = 130, horizon_days: int = 210,
     Stock is what the Cash forecast counts (basis = get_inventory_value_basis):
     each location at its own latest report, manual locations at each ASIN's
     latest entry, stale reports and Canada's Remote Fulfillment mirrors of US
-    stock left out — brought up to today by stock_now() (now). Pass basis and
-    now in to show their notes next to the runway.
+    stock left out, and Walmart's WFS stock too (amazon_basis) — brought up to
+    today by stock_now() (now). Pass basis and now in to show their notes next
+    to the runway (now from stock_now(amazon_basis(basis), …)).
 
     Cover counts drafts too, but drafts have no arrival date: a product whose
     on-hand stock runs out before the occasion while its drafts would cover it
@@ -425,7 +450,7 @@ def build_occasion_runway(lead_days: int = 130, horizon_days: int = 210,
         if not basis.get("snapshot_date"):
             return []                       # no FBA / AWD / 3PL report to date stock by
         if now is None:
-            now = stock_now(basis, sales_lookback, conn)
+            now = stock_now(amazon_basis(basis), sales_lookback, conn)
     finally:
         conn.close()
     onhand, drafts, daily = now["onhand"], now["drafts"], now["daily"]

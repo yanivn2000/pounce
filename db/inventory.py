@@ -56,6 +56,8 @@ LOCATIONS = {
     "AWD_US":     {"label": "AWD US",       "type": "AWD",        "marketplace": "amazon.com"},
     "AWD_CN":     {"label": "AWD CN ⚠️",    "type": "AWD",        "marketplace": None},
     "3PL_UK":     {"label": "3PL UK",       "type": "3PL",        "marketplace": "amazon.co.uk"},
+    # Walmart Fulfillment Services: sells on Walmart, not on Amazon
+    "WFS_US":     {"label": "WFS US",       "type": "WFS",        "marketplace": None},
     "WH_CN":      {"label": "WH China",     "type": "Warehouse",  "marketplace": None},
     "PRODUCTION": {"label": "Production",   "type": "Production", "marketplace": None},
 }
@@ -488,6 +490,74 @@ def import_spm_csv(file_obj, snapshot_date: str = None) -> tuple[int, list[str],
     return imported, warnings, list(set(unmapped))
 
 
+# Walmart's inventory report (Seller Center › WFS › Inventory): the units
+# columns it lists, and what each is here.
+_WFS_COLS = {"available units": "units_available", "inbound units": "units_inbound",
+             "reserved units": "units_reserved", "unavailable units": "units_unsellable"}
+_WFS_UPDATE_COLS = ("units_available", "units_inbound", "units_reserved", "units_unsellable")
+
+
+def import_wfs_report(file_obj, snapshot_date: str = None) -> tuple[int, list[str], list[str]]:
+    """Walmart WFS inventory report as Walmart gives it (.xlsx or CSV: Item name,
+    GTIN, Item ID, SKU, …, Available units, Reserved units, Inbound units,
+    Unavailable units, …) into location WFS_US. SKUs map to ASINs by the
+    catalog, else the SKU → ASIN map. Reserved = Walmart orders not shipped;
+    Unavailable is kept as unsellable (not counted as stock). A file without
+    the units columns is refused. Returns (imported SKUs, warnings, unmapped)."""
+    if snapshot_date is None:
+        snapshot_date = str(date.today())
+    warnings: list[str] = []
+    try:
+        df = _spm_to_df(file_obj)          # first sheet, header = the row with 'SKU'
+    except Exception as e:
+        return 0, [f"Failed to read the Walmart file: {e}"], []
+    df.columns = [str(c).strip() for c in df.columns]
+    by_low = {c.lower(): c for c in df.columns}
+    sku_col = by_low.get("sku")
+    if not sku_col or "available units" not in by_low:
+        return 0, [f"Not a Walmart WFS inventory report (needs SKU and Available units). "
+                   f"Columns: {list(df.columns)}"], []
+    name_col = by_low.get("item name")
+
+    conn = get_conn()
+    cat = {}
+    for r in conn.execute("SELECT sku, asin FROM products_catalog "
+                          "WHERE COALESCE(sku, '') <> '' AND COALESCE(asin, '') <> ''"):
+        cat.setdefault(_norm_sku(r["sku"]), str(r["asin"]).strip().upper())
+    mapped = {}
+    for r in conn.execute("SELECT sku, asin FROM sku_asin_map"):
+        mapped.setdefault(_norm_sku(r["sku"]), str(r["asin"]).strip().upper())
+
+    def _int(row, col):
+        try:
+            v = float(str(row.get(col, 0) or 0).replace(",", ""))
+            return 0 if math.isnan(v) else int(v)
+        except (TypeError, ValueError):
+            return 0
+
+    rows, unmapped = [], []
+    for _, row in df.iterrows():
+        sku = _text(row.get(sku_col))
+        if not sku:
+            continue
+        asin = cat.get(_norm_sku(sku)) or mapped.get(_norm_sku(sku))
+        if not asin:
+            unmapped.append(sku)
+            continue
+        units = {f: _int(row, by_low[c]) for c, f in _WFS_COLS.items() if c in by_low}
+        rows.append(_sku_row(asin, sku, _text(row.get(name_col)) if name_col else "", **units))
+    rows = _dedupe_skus(rows, warnings)
+
+    imported = 0
+    if rows:
+        with conn:
+            written = set(_save_location_snapshot(conn, snapshot_date, "WFS_US", rows, "wfs",
+                                                  _WFS_UPDATE_COLS, warnings))
+        imported = sum(1 for r in rows if r["asin"] in written)
+    conn.close()
+    return imported, warnings, sorted(set(unmapped))
+
+
 def import_whcn_csv(file_obj, snapshot_date: str = None) -> tuple[int, list[str]]:
     """
     Parse a simple WH_CN CSV with columns: asin, units (and optionally title).
@@ -711,7 +781,7 @@ def get_inventory_overview(cost_map: dict, avg_daily_sales: dict,
     # Totals
     fba_cols = [c for c in FBA_LOCATIONS if c in pivot.columns]
     awd_cols = [c for c in AWD_LOCATIONS if c in pivot.columns]
-    all_avail = fba_cols + awd_cols + ["3PL_UK", "WH_CN"]
+    all_avail = fba_cols + awd_cols + ["3PL_UK", "WFS_US", "WH_CN"]
     pivot["total_available"] = pivot[[c for c in all_avail if c in pivot.columns]].sum(axis=1)
 
     # Value = total units × landed cost

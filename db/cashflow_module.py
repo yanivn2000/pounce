@@ -733,7 +733,8 @@ _SAME_ROUND_DAYS = 7
 _PAIRED_LOCATIONS = (("AWD_US", "FBA_US"), ("3PL_UK", "FBA_UK"))
 _PAIR_DAYS = 2
 # Where a shipment's goods show up once Amazon / the 3PL sees them coming, in
-# matching order. A destination not listed (China, unknown) is never matched: a
+# matching order (a US shipment to Walmart, goes_to_wfs: WFS_US instead — the
+# Walmart report lists inbound). A destination not listed (China, unknown) is never matched: a
 # draft counts until it is marked shipped, a shipment on the way until it is
 # marked received.
 _DRAFT_DEST_LOCATIONS = {
@@ -1364,7 +1365,9 @@ def get_inventory_value_basis(conn) -> dict:
         value = sum(u * uc(a) for a, u in d["by_asin"].items())
         dest = (d["destination"] or "").strip().upper()
         # Only locations counted now: a report that is left out holds nothing.
-        locs = [loc for loc in _DRAFT_DEST_LOCATIONS.get(dest, ())
+        dest_locs = (("WFS_US",) if dest == "US" and goes_to_wfs(d["name"], d.get("address"))
+                     else _DRAFT_DEST_LOCATIONS.get(dest, ()))
+        locs = [loc for loc in dest_locs
                 if loc in out["location_dates"] and loc not in _MANUAL_LOCATIONS]
         entry = {"id": d["id"], "name": d["name"], "destination": d["destination"],
                  "created": d["created"], "kind": d["kind"], "shipped": d["shipped"],
@@ -1408,6 +1411,13 @@ def get_inventory_value_basis(conn) -> dict:
                 out["incoming_units_by_asin"][a] = out["incoming_units_by_asin"].get(a, 0) + u
         out["incoming"].append(entry)
     return out
+
+
+def goes_to_wfs(name, address) -> bool:
+    """A US shipment to Walmart WFS, not to Amazon: its name or address says
+    WFS or Walmart."""
+    t = f"{name or ''} {address or ''}".upper()
+    return "WFS" in t or "WALMART" in t
 
 
 def goes_to_spm(name, address) -> bool:

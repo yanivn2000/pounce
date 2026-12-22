@@ -35,7 +35,7 @@ from db.bid_changes import (
 )
 from db.settings import get_alert_thresholds, save_setting
 from db.inventory import (
-    import_fba_csv, import_awd_csv, import_spm_csv, import_whcn_csv,
+    import_fba_csv, import_awd_csv, import_spm_csv, import_whcn_csv, import_wfs_report,
     upsert_manual_inventory, save_sku_mapping,
     get_inventory_overview, get_avg_daily_sales, get_inventory_alerts, get_sold_units,
     get_latest_inventory, get_snapshot_held_units, LOCATIONS, FBA_LOCATIONS,
@@ -1311,7 +1311,8 @@ if _page == "stock-outs":
 # TAB — OCCASIONS (Occasion Runway)
 # ══════════════════════════════════════════════════════════════════════════════
 if _page == "occasions":
-    from db.occasions import build_occasion_runway, stock_now, _REGION_FLAG, OCCASIONS
+    from db.occasions import (build_occasion_runway, stock_now, amazon_basis, NOT_FOR_AMAZON,
+                              _REGION_FLAG, OCCASIONS)
     from db.stockouts import SEASON_CUTOFF as _OC_SEASON_CUTOFF
 
     _oc1, _oc2, _oc3 = st.columns(3)
@@ -1361,7 +1362,7 @@ if _page == "occasions":
                 "stock by (manual WH China / Production entries alone are not used). Upload one "
                 f"in {_nav_where('stock-upload')}.")
     # The reports' stock brought up to today: sales since each report come off
-    _oc_now = stock_now(_oc_basis, int(_oc_lookback)) if _oc_ready else None
+    _oc_now = stock_now(amazon_basis(_oc_basis), int(_oc_lookback)) if _oc_ready else None
     _runway = (build_occasion_runway(int(_oc_lead), int(_oc_horizon), int(_oc_lookback),
                                      basis=_oc_basis, now=_oc_now) if _oc_ready else [])
     _oc_has_drafts = bool(_oc_now and any(_oc_now["drafts"].values()))
@@ -1384,7 +1385,7 @@ if _page == "occasions":
         _oc_manual = ("WH_CN", "PRODUCTION")
         _oc_by_day = {}
         for _l, _d in sorted(_oc_basis["location_dates"].items()):
-            if _l not in _oc_manual:
+            if _l not in _oc_manual and _l not in NOT_FOR_AMAZON:
                 _oc_by_day.setdefault(_d, []).append(_oc_lbl(_l))
         _oc_dates = "; ".join(f"{', '.join(v)} of {_oc_d(k)}"
                               for k, v in sorted(_oc_by_day.items(), reverse=True))
@@ -1392,6 +1393,8 @@ if _page == "occasions":
         st.caption(
             "**On hand** = the inventory reports the Cash forecast counts "
             f"({_oc_dates}" + (f"; manual entries: {', '.join(_oc_man)}" if _oc_man else "")
+            + ("; not Walmart WFS stock, which doesn't sell on Amazon"
+               if any(_l in NOT_FOR_AMAZON for _l in _oc_basis["location_dates"]) else "")
             + ")"
             + (f", less what was ordered from each report's day on "
                f"({_oc_mkts(_oc_now['starts'])}"
@@ -1773,7 +1776,7 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                 if _loc not in _overview.columns:
                     continue
                 _col_label = _meta["label"]
-                if _loc in ("FBA_US", "AWD_US"):
+                if _loc in ("FBA_US", "AWD_US", "WFS_US"):
                     _REGION_BASE["US"].append(_col_label)
                 elif _loc in ("FBA_CA",):
                     _REGION_BASE["CA"].append(_col_label)
@@ -2281,6 +2284,34 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                     save_sku_mapping(_map_sku.strip(), _map_asin.strip().upper())
                     st.success(f"✅ {_map_sku} → {_map_asin}")
                     st.rerun()
+
+        st.divider()
+
+        # Walmart WFS upload
+        st.markdown("### 🛒 Walmart WFS")
+        st.markdown(f"<p style='font-size:0.83rem;color:{T['text_secondary']};'>Upload Walmart's "
+                    f"inventory report as Walmart gives it (Seller Center › WFS › Inventory, "
+                    f".xlsx or CSV). SKUs map to ASINs by the catalog. Walmart sales aren't "
+                    f"imported, so this stock is counted as the report shows it until the next "
+                    f"upload.</p>", unsafe_allow_html=True)
+        _wfs_msg = st.session_state.pop("_wfs_import_msg", None)
+        if _wfs_msg is not None:
+            if _wfs_msg["n"]:
+                st.success(f"✅ {_wfs_msg['n']} SKUs imported into WFS US.")
+            for _w in _wfs_msg["w"]:
+                st.warning(_w)
+            if _wfs_msg["unmapped"]:
+                st.warning(f"⚠️ {len(_wfs_msg['unmapped'])} SKUs not in the catalog: "
+                           + ", ".join(_wfs_msg["unmapped"])
+                           + f". Add them in {_nav_where('products')} (or map them below), "
+                             f"then re-import.")
+        _wfs_f = st.file_uploader("Walmart WFS inventory report", type=["xlsx", "csv", "txt"],
+                                  key="wfs_upload")
+        if _wfs_f and st.button("Import WFS", key="btn_wfs"):
+            _n, _w, _unmapped = import_wfs_report(_wfs_f, _snap_date_upload)
+            st.session_state["_wfs_import_msg"] = {"n": _n, "w": list(_w),
+                                                   "unmapped": list(_unmapped)}
+            st.rerun()
 
         st.divider()
 
@@ -9626,7 +9657,8 @@ if _page == "stock-value":
             f"📈 Projection to {_sv_proj['to']}: {_sv_proj['sold']:,} units sell in the "
             f"{_sv_proj['days']} days after today, at the pace of the last {_sv_look} days, "
             f"each marketplace from its own FBA stock (AWD and 3PL stock reach FBA later; "
-            f"shipments not received yet don't sell)."
+            f"shipments not received yet don't sell; Walmart sales aren't imported, so WFS "
+            f"stock stays as its report shows it)."
             + (f" {_sv_proj['short']:,} more would sell at that pace but FBA runs out."
                if _sv_proj["short"] else "")
             + " A pace measured before a holiday peak overstates the days after it.")

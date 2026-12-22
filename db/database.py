@@ -1640,6 +1640,7 @@ def get_report_freshness() -> list[dict]:
         ("AWD_US",  "AWD Inventory — US",       14),
         ("AWD_CN",  "AWD Inventory — CN",       30),
         ("3PL_UK",  "3PL Inventory — UK (SPM)", 14),
+        ("WFS_US",  "Walmart WFS Inventory — US", 14),
         ("WH_CN",   "Warehouse — China",        30),
     ]:
         d = _q(
