@@ -9,7 +9,13 @@ Three amounts on the stock held on a day:
   duty      duty % × the product value of units whose shipment's duty is paid.
 
 The rates are settings (app_settings, edited on the page). Each shipment says
-whether its freight and its duty are paid (shipments.freight_paid / duty_paid).
+whether its freight and its duty are paid (shipments.freight_paid / duty_paid)
+and, once known, what they actually came to (shipments.freight_actual /
+duty_actual, $): an actual amount replaces the rate for that shipment — freight
+shared over the units it shipped, duty over the product value it shipped — so
+its units held carry their share. A shipment to Canada (is_canada) pays no duty
+of its own: it is in the freight (DDP), so its duty counts as paid with its
+freight, at $0.
 
 The stock is the Cash forecast's (cashflow_module.get_inventory_value_basis):
 the reports' stock plus shipments not in the reports yet, brought to today by
@@ -42,6 +48,18 @@ UNSHIPPED_NAME = "Not shipped yet (China / factory stock)"
 # A product's stock beyond what the listed shipments hold: from shipments
 # before those listed (or not entered), all paid.
 EARLIER_NAME = "Older stock (earlier shipments, paid)"
+
+def is_canada(destination, name) -> bool:
+    """A shipment to Canada: destination CA, or — when the destination names no
+    other country (e.g. 'FBA') — 'CA' / 'Canada' in its name."""
+    import re
+    dest = (destination or "").strip().upper()
+    if dest in ("CA", "CANADA"):
+        return True
+    if dest in ("US", "USA", "UK", "GB"):
+        return False
+    return bool(re.search(r"\b(CA|CANADA)\b", (name or "").upper()))
+
 
 FREIGHT_KEY = "stock_value_freight_per_unit"
 DUTY_KEY = "stock_value_duty_pct"
@@ -93,14 +111,30 @@ def set_paid(shipment_id: int, freight_paid: bool | None = None,
     conn.close()
 
 
+def set_actual(shipment_id: int, which: str, amount: float | None) -> None:
+    """A shipment's actual freight or duty in $ (which = 'freight' / 'duty');
+    None clears it (back to the rate). An amount also marks it paid: a known
+    bill is a cost of the stock (the books are on accrual)."""
+    col, paid = {"freight": ("freight_actual", "freight_paid"),
+                 "duty": ("duty_actual", "duty_paid")}[which]
+    conn = get_conn()
+    with conn:
+        if amount is None:
+            conn.execute(f"UPDATE shipments SET {col} = NULL WHERE id = ?", (shipment_id,))
+        else:
+            conn.execute(f"UPDATE shipments SET {col} = ?, {paid} = 1 WHERE id = ?",
+                         (max(0.0, float(amount)), shipment_id))
+    conn.close()
+
+
 def _shipments(conn) -> list[dict]:
     """Every shipment (draft or shipped) with its units by ASIN (cartons ×
     carton units; one catalog row per SKU), newest first: drafts, then shipped
     ones by the day shipped."""
     rows = conn.execute("""
         SELECT sh.id, sh.name, sh.destination, sh.status, sh.created_at, sh.updated_at,
-               sh.received_at, sh.freight_paid, sh.duty_paid,
-               pc.asin, SUM(sl.num_cartons * COALESCE(pc.carton_units, 0))
+               sh.received_at, sh.freight_paid, sh.duty_paid, sh.freight_actual,
+               sh.duty_actual, pc.asin, SUM(sl.num_cartons * COALESCE(pc.carton_units, 0))
         FROM shipments sh
         LEFT JOIN shipment_lines sl ON sl.shipment_id = sh.id
         LEFT JOIN (SELECT UPPER(sku) AS usku, MAX(UPPER(asin)) AS asin,
@@ -112,7 +146,7 @@ def _shipments(conn) -> list[dict]:
     """).fetchall()
     out: dict[int, dict] = {}
     for (sid, name, dest, status, created, updated, received, fpaid, dpaid,
-         asin, units) in rows:
+         factual, dactual, asin, units) in rows:
         shipped = status == "shipped"
         s = out.setdefault(sid, {
             "id": sid, "name": name, "destination": dest,
@@ -120,6 +154,8 @@ def _shipments(conn) -> list[dict]:
             "date": ((updated if shipped else created) or "")[:10],
             "received": (received or "")[:10] or None,
             "freight_paid": bool(fpaid), "duty_paid": bool(dpaid),
+            "freight_actual": factual, "duty_actual": dactual,
+            "canada": is_canada(dest, name),
             "by_asin": {}})
         if asin and units:
             s["by_asin"][asin] = s["by_asin"].get(asin, 0) + int(units)
@@ -194,7 +230,11 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
 
     Returns {
       as_of, rates, products, freight, duty, units,
-      shipments: [shipment dict + held {asin: units}, units, products, freight, duty],
+      shipments: [shipment dict + held {asin: units}, units, products, freight, duty,
+                  units_shipped, value_shipped, freight_basis / duty_basis
+                  ('rate' | 'actual' | 'in freight' for Canada's duty),
+                  freight_unit ($ a unit), duty_ratio ($ per $ of product),
+                  duty_counted (Canada: = freight_paid)],
       earlier:   {units, products, freight, duty, by_asin}  (before the shipments listed),
       unshipped: the same for stock never shipped (UNSHIPPED_LOCATIONS),
       by_status: [{freight_paid, duty_paid, units, products, freight, duty,
@@ -202,8 +242,10 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
       by_asin:   {asin: {units, unit_cost, products, freight, duty,
                          freight_paid_units, freight_unpaid_units, duty_paid_units,
                          duty_unpaid_units, duty_paid_products,
+                         freight_rate_units / freight_actual ($ from actual bills),
+                         duty_rate_products / duty_actual ($ from actual bills),
                          parts: [{source, kind, units, freight_paid, duty_paid,
-                                  products, freight, duty}]}}
+                                  freight_basis, duty_basis, products, freight, duty}]}}
                  — parts = where the product's units are counted from (kind: a
                  shipment's kind, 'unshipped' or 'earlier'),
       factory:   {units, products, by_sku: [{sku, name, units, unit_cost, products}]},
@@ -275,15 +317,45 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
 
     by_asin: dict[str, dict] = {}
 
-    def add(a, units, f_paid, d_paid, source, kind) -> tuple[float, float, float]:
+    # Each shipment's freight per unit and duty per $ of product: its actual
+    # amounts shared over what it shipped, else the rates. Canada: duty is in
+    # the freight — paid with it, $0 of its own.
+    for s in ships:
+        s["units_shipped"] = int(sum(s["by_asin"].values()))
+        s["value_shipped"] = sum(u * uc(a) for a, u in s["by_asin"].items())
+        if s["freight_actual"] is not None:
+            s["freight_basis"] = "actual"
+            s["freight_unit"] = (s["freight_actual"] / s["units_shipped"]
+                                 if s["units_shipped"] else 0.0)
+        else:
+            s["freight_basis"], s["freight_unit"] = "rate", fr
+        if s["canada"]:
+            s["duty_basis"], s["duty_ratio"] = "in freight", 0.0
+            s["duty_counted"] = s["freight_paid"]
+        else:
+            s["duty_counted"] = s["duty_paid"]
+            if s["duty_actual"] is not None:
+                s["duty_basis"] = "actual"
+                s["duty_ratio"] = (s["duty_actual"] / s["value_shipped"]
+                                   if s["value_shipped"] else 0.0)
+            else:
+                s["duty_basis"], s["duty_ratio"] = "rate", dp
+
+    def add(a, units, f_paid, d_paid, source, kind, f_unit=None, d_ratio=None,
+            f_basis="rate", d_basis="rate") -> tuple[float, float, float]:
+        f_unit = fr if f_unit is None else f_unit
+        d_ratio = dp if d_ratio is None else d_ratio
         p = units * uc(a)
-        f = units * fr if f_paid else 0.0
-        d = p * dp if d_paid else 0.0
+        f = units * f_unit if f_paid else 0.0
+        d = p * d_ratio if d_paid else 0.0
         r = by_asin.setdefault(a, {"units": 0, "unit_cost": uc(a), "products": 0.0,
                                    "freight": 0.0, "duty": 0.0,
                                    "freight_paid_units": 0, "freight_unpaid_units": 0,
                                    "duty_paid_units": 0, "duty_unpaid_units": 0,
-                                   "duty_paid_products": 0.0, "parts": []})
+                                   "duty_paid_products": 0.0,
+                                   "freight_rate_units": 0, "freight_actual": 0.0,
+                                   "duty_rate_products": 0.0, "duty_actual": 0.0,
+                                   "parts": []})
         r["units"] += units
         r["products"] += p
         r["freight"] += f
@@ -292,15 +364,29 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
         r["duty_paid_units" if d_paid else "duty_unpaid_units"] += units
         if d_paid:
             r["duty_paid_products"] += p
+        if f_paid:
+            if f_basis == "actual":
+                r["freight_actual"] += f
+            else:
+                r["freight_rate_units"] += units
+        if d_paid:
+            if d_basis == "actual":
+                r["duty_actual"] += d
+            elif d_basis == "rate":
+                r["duty_rate_products"] += p
         r["parts"].append({"source": source, "kind": kind, "units": units,
                            "freight_paid": bool(f_paid), "duty_paid": bool(d_paid),
+                           "freight_basis": f_basis if f_paid else None,
+                           "duty_basis": d_basis if d_paid else None,
                            "products": p, "freight": f, "duty": d})
         return p, f, d
 
     for s in ships:
         s["units"], s["products"], s["freight"], s["duty"] = 0, 0.0, 0.0, 0.0
         for a, u in s["held"].items():
-            p, f, d = add(a, u, s["freight_paid"], s["duty_paid"], s["name"], s["kind"])
+            p, f, d = add(a, u, s["freight_paid"], s["duty_counted"], s["name"], s["kind"],
+                          s["freight_unit"], s["duty_ratio"], s["freight_basis"],
+                          s["duty_basis"])
             s["units"] += u
             s["products"] += p
             s["freight"] += f
@@ -321,7 +407,7 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
     # Stock by payment status: (freight paid, duty paid) → amounts, and the
     # shipments in it (the earlier stock has none).
     groups: dict[tuple, dict] = {}
-    for key, name, part in ([((s["freight_paid"], s["duty_paid"]), s["name"], s)
+    for key, name, part in ([((s["freight_paid"], s["duty_counted"]), s["name"], s)
                              for s in ships if s["units"]]
                             + ([((False, False), UNSHIPPED_NAME, ns)] if ns["units"] else [])
                             + ([((True, True), None, e)] if e["units"] else [])):

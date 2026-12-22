@@ -4751,7 +4751,8 @@ div:has(#ship-list-nav-marker) ~ div button {
                     _pcol.checkbox(_lbl, key=_pk, on_change=_ship_tick,
                                    args=(_sid, _which, _pk))
                 st.caption(f"Freight and duty of the units still held count in "
-                           f"{_nav_where('stock-value')} once ticked.")
+                           f"{_nav_where('stock-value')} once ticked; enter the actual "
+                           f"bills there. Canada: duty is in the freight.")
 
     with _ship_col_form:
         _ship_form(_sel_ship, _all_skus, _ship_counted)
@@ -9626,12 +9627,15 @@ if _page == "stock-value":
         st.number_input(
             "Freight per unit ($)", min_value=0.0, step=0.05, format="%.2f", key="sv_fr",
             on_change=_sv_save_rates,
-            help="Counted on units whose shipment's freight is paid.")
+            help="Counted on units whose shipment's freight is paid and has no actual "
+                 "freight entered below.")
     with _svc4:
         st.number_input(
             "Duty (% of product value)", min_value=0.0, max_value=500.0, step=1.0,
             format="%.1f", key="sv_du", on_change=_sv_save_rates,
-            help="Counted on the product value of units whose shipment's duty is paid.")
+            help="Counted on the product value of units whose shipment's duty is paid and "
+                 "has no actual duty entered below. Not on Canada: its duty is in the "
+                 "freight.")
 
     _svr = _sv.stock_value(as_of=_sv_day, lookback_days=int(_sv_look))
     _sv_total = _svr["products"] + _svr["freight"] + _svr["duty"]
@@ -9706,8 +9710,14 @@ if _page == "stock-value":
         "a received shipment's units are the last of that product to sell. All other stock "
         "of the product is from shipments that are paid, or older.")
 
-    # ── Shipments: tick what is paid ──
-    st.subheader("Shipments — tick what is paid")
+    # ── Shipments: tick what is paid, enter the actual bills ──
+    st.subheader("Shipments — what is paid, and the actual bills")
+    st.caption(
+        "Enter a shipment's actual freight and duty ($, the whole shipment) once the bill "
+        "is known or paid: it replaces the rate above for that shipment and is shared over "
+        "the units it shipped (duty by product value), so the units still held carry their "
+        "share. Entering an amount ticks it paid; clear the amount to go back to the rate. "
+        "🇨🇦 Canada has no duty of its own — it is in the freight.")
     _sv_kind = {"received": "🟢 Received", "on_the_way": "🚢 On the way", "draft": "📝 Draft"}
     _sv_ships = _svr["shipments"]
     if not _sv_ships:
@@ -9717,24 +9727,45 @@ if _page == "stock-value":
         # (callback); each run shows what is saved.
         def _sv_tick(_sid, _which, _key):
             _sv.set_paid(_sid, **{_which: bool(st.session_state[_key])})
+
+        def _sv_actual(_sid, _which, _key):
+            _v = st.session_state[_key]
+            _sv.set_actual(_sid, _which, None if _v is None else float(_v))
         _sv_md = lambda t: str(t or "").replace("\\", "\\\\").replace("*", "\\*") \
             .replace("_", "\\_").replace("`", "\\`")
-        _sv_w = [4, 2, 1.6, 1.6, 1.3, 1.3]
-        for _c, _h in zip(st.columns(_sv_w), ("Shipment", "Status", "Shipped", "Units shipped",
-                                              "Freight paid", "Duty paid")):
+        _sv_w = [3.2, 1.6, 1.3, 1.1, 0.9, 1.6, 0.9, 1.6, 1.5]
+        for _c, _h in zip(st.columns(_sv_w), (
+                "Shipment", "Status", "Shipped", "Units shipped", "Freight paid",
+                "Freight, actual ($)", "Duty paid", "Duty, actual ($)", "In the value now")):
             _c.markdown(f"**{_h}**")
         for _s in _sv_ships:
             _c = st.columns(_sv_w)
-            _c[0].markdown(_sv_md(_s["name"]))
+            _c[0].markdown(("🇨🇦 " if _s["canada"] else "") + _sv_md(_s["name"]))
             _c[1].markdown(_sv_kind.get(_s["kind"], _s["kind"]))
             _c[2].markdown(_s["date"] if _s["kind"] != "draft" else "")
-            _c[3].markdown(f"{int(sum(_s['by_asin'].values())):,}")
-            for _col, _which, _lbl in ((_c[4], "freight_paid", "Freight paid"),
-                                       (_c[5], "duty_paid", "Duty paid")):
-                _k = f"sv_{_which}_{_s['id']}"
-                st.session_state[_k] = bool(_s[_which])
-                _col.checkbox(f"{_lbl} — {_s['name']}", key=_k, label_visibility="collapsed",
-                              on_change=_sv_tick, args=(_s["id"], _which, _k))
+            _c[3].markdown(f"{int(_s['units_shipped']):,}")
+            _sv_cells = [(_c[4], _c[5], "freight", "Freight")]
+            if not _s["canada"]:
+                _sv_cells.append((_c[6], _c[7], "duty", "Duty"))
+            else:
+                _c[6].markdown("—")
+                _c[7].caption("In the freight")
+            for _tcol, _acol, _which, _lbl in _sv_cells:
+                _k = f"sv_{_which}_paid_{_s['id']}"
+                st.session_state[_k] = bool(_s[f"{_which}_paid"])
+                _tcol.checkbox(f"{_lbl} paid — {_s['name']}", key=_k,
+                               label_visibility="collapsed", on_change=_sv_tick,
+                               args=(_s["id"], f"{_which}_paid", _k))
+                _ak = f"sv_{_which}_actual_{_s['id']}"
+                _av = _s[f"{_which}_actual"]
+                st.session_state[_ak] = None if _av is None else float(_av)
+                _acol.number_input(
+                    f"{_lbl}, actual ($) — {_s['name']}", min_value=0.0, step=100.0,
+                    format="%.2f", key=_ak, label_visibility="collapsed",
+                    placeholder="rate", on_change=_sv_actual, args=(_s["id"], _which, _ak))
+            _c[8].markdown(f"${_s['freight'] + _s['duty']:,.2f}" if _s["units"] else "—",
+                           help=f"Freight ${_s['freight']:,.2f} + duty ${_s['duty']:,.2f} on "
+                                f"the {_s['units']:,} units of this shipment still held.")
     _sv_f = _svr["factory"]
     if _sv_f["units"]:
         st.caption(
@@ -9779,18 +9810,27 @@ if _page == "stock-value":
             **_sv_units_cfg, **_sv_money_cfg,
             "Unit cost ($)": st.column_config.NumberColumn(format="$%.4f"),
         })
-        _sv_fpu = int(_sv_pdf["Freight paid (units)"].sum())
-        _sv_dpp = sum(r["duty_paid_products"] for r in _svr["by_asin"].values())
+        _sv_ba = [r for r in _svr["by_asin"].values() if r["units"] > 0]
+        _sv_fru = int(sum(r["freight_rate_units"] for r in _sv_ba))
+        _sv_fa = sum(r["freight_actual"] for r in _sv_ba)
+        _sv_drp = sum(r["duty_rate_products"] for r in _sv_ba)
+        _sv_da = sum(r["duty_actual"] for r in _sv_ba)
         # the rate as stored (0.375 stays 0.375), at least 2 decimals
         _sv_rf = f"{_sv_rate_f:,.6f}".rstrip("0")
         _sv_rf = _sv_rf if len(_sv_rf.split(".")[1]) >= 2 else f"{_sv_rate_f:,.2f}"
         st.caption(
-            f"Check: Freight = freight-paid units × ${_sv_rf} "
-            f"({_sv_fpu:,} × ${_sv_rf} = ${_sv_fpu * _sv_rate_f:,.2f}). "
-            f"Duty = {_sv_rate_d:g}% of the duty-paid units' product value "
-            f"({_sv_rate_d:g}% × ${_sv_dpp:,.2f} = ${_sv_dpp * _sv_rate_d / 100:,.2f}). "
-            f"Paid + not paid = Units, for freight and for duty. Where each product's units "
-            f"come from: the table below.")
+            f"Check: Freight = units at the rate × ${_sv_rf} "
+            f"({_sv_fru:,} × ${_sv_rf} = ${_sv_fru * _sv_rate_f:,.2f})"
+            + (f" + the held units' share of actual freight bills (${_sv_fa:,.2f})"
+               if _sv_fa else "")
+            + f". Duty = {_sv_rate_d:g}% of the product value at the rate "
+            f"({_sv_rate_d:g}% × ${_sv_drp:,.2f} = ${_sv_drp * _sv_rate_d / 100:,.2f})"
+            + (f" + the held units' share of actual duty bills (${_sv_da:,.2f})"
+               if _sv_da else "")
+            + (". Canada has no duty of its own (it is in the freight): its units count as "
+               "duty paid, at $0" if any(s["canada"] and s["units"] for s in _sv_ships) else "")
+            + ". Paid + not paid = Units, for freight and for duty. Where each product's units "
+            "come from: the table below.")
         st.download_button("⬇️ Download CSV", _sv_pdf.to_csv(index=False).encode("utf-8"),
                            file_name=f"stock_value_{_svr['as_of']}.csv", mime="text/csv",
                            key="sv_csv")
@@ -9799,7 +9839,8 @@ if _page == "stock-value":
         _sv_kind_txt = {"received": "🟢 Received", "on_the_way": "🚢 On the way",
                         "draft": "📝 Draft", "unshipped": "🏭 Not shipped",
                         "earlier": "🟢 Older stock"}
-        _sv_yn = lambda b: "✅" if b else "❌"
+        _sv_how = {"rate": "✅ rate", "actual": "✅ actual bill", "in freight": "✅ in freight"}
+        _sv_yn = lambda paid, how: _sv_how.get(how or "rate", "✅") if paid else "❌"
         _sv_parts = pd.DataFrame([{
             "ASIN": a,
             "SKU": _sv_names.get(a, ("", ""))[0],
@@ -9807,8 +9848,8 @@ if _page == "stock-value":
             "Counted as from": p["source"],
             "Status": _sv_kind_txt.get(p["kind"], p["kind"]),
             "Units": int(p["units"]),
-            "Freight paid": _sv_yn(p["freight_paid"]),
-            "Duty paid": _sv_yn(p["duty_paid"]),
+            "Freight paid": _sv_yn(p["freight_paid"], p.get("freight_basis")),
+            "Duty paid": _sv_yn(p["duty_paid"], p.get("duty_basis")),
             "Products ($)": round(p["products"], 2),
             "Freight ($)": round(p["freight"], 2),
             "Duty ($)": round(p["duty"], 2),

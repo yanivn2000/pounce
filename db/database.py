@@ -1256,6 +1256,12 @@ def _migrate_shipments(conn: sqlite3.Connection):
             conn.execute("ALTER TABLE shipments ADD COLUMN duty_paid INTEGER NOT NULL DEFAULT 0")
             conn.execute("UPDATE shipments SET duty_paid = 1 WHERE received_at IS NOT NULL")
             conn.commit()
+        # The shipment's actual freight / duty in $, once known (NULL = use the
+        # per-unit rate / duty %).
+        for col in ("freight_actual", "duty_actual"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE shipments ADD COLUMN {col} REAL")
+                conn.commit()
     except Exception:
         pass
 

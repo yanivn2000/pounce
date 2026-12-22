@@ -109,8 +109,75 @@ class StockValue(Base):
             self.assertAlmostEqual(sum(p[k] for p in a["parts"]), a[k])
         r = self.value(now({"A1": 160}))                    # + 20 older stock, paid
         self.assertIn({"source": sv.EARLIER_NAME, "kind": "earlier", "units": 20,
-                       "freight_paid": True, "duty_paid": True, "products": 40.0,
+                       "freight_paid": True, "duty_paid": True, "freight_basis": "rate",
+                       "duty_basis": "rate", "products": 40.0,
                        "freight": 20 * 0.4, "duty": 40.0 * 0.20}, r["by_asin"]["A1"]["parts"])
+
+    def test_an_actual_bill_replaces_the_rate_shared_over_what_shipped(self):
+        # old shipped 100 units ($200 of product); 60 of them are still held.
+        sv.set_actual(self.old, "freight", 150.0)          # $1.50 a unit
+        sv.set_actual(self.old, "duty", 30.0)              # 15% of product value
+        r = self.value(now({"A1": 100}))                   # 40 new + 60 old
+        old = self.ship(r, self.old)
+        self.assertEqual((old["units"], old["units_shipped"]), (60, 100))
+        self.assertEqual((old["freight_basis"], old["duty_basis"]), ("actual", "actual"))
+        self.assertAlmostEqual(old["freight"], 60 * 1.5)
+        self.assertAlmostEqual(old["duty"], 60 * 2.0 * 0.15)
+        self.assertAlmostEqual(r["freight"], 90.0)         # the new one is not paid
+        a = r["by_asin"]["A1"]
+        self.assertAlmostEqual(a["freight_actual"], 90.0)
+        self.assertEqual(a["freight_rate_units"], 0)
+        self.assertAlmostEqual(a["duty_actual"], 18.0)
+        # the earlier stock stays at the rate
+        r = self.value(now({"A1": 160}))                   # + 20 earlier
+        a = r["by_asin"]["A1"]
+        self.assertAlmostEqual(a["freight"], 100 * 1.5 + 20 * 0.4)
+        self.assertEqual(a["freight_rate_units"], 20)
+        # cleared: back to the rate
+        sv.set_actual(self.old, "freight", None)
+        r = self.value(now({"A1": 100}))
+        self.assertAlmostEqual(self.ship(r, self.old)["freight"], 60 * 0.4)
+        self.assertEqual(self.ship(r, self.old)["freight_basis"], "rate")
+
+    def test_entering_a_bill_ticks_it_paid(self):
+        sv.set_actual(self.new, "freight", 80.0)           # 40 units shipped: $2 a unit
+        r = self.value(now({"A1": 40}))
+        new = self.ship(r, self.new)
+        self.assertTrue(new["freight_paid"])
+        self.assertFalse(new["duty_paid"])
+        self.assertAlmostEqual(r["freight"], 80.0)
+        sv.set_actual(self.new, "freight", None)           # clearing keeps the tick
+        self.assertTrue(self.ship(self.value(now({"A1": 40})), self.new)["freight_paid"])
+
+    def test_canada_pays_no_duty_of_its_own(self):
+        ca = self.shipment("to canada", "CA", f"{Y}-03-02", {"S1": 5}, status="shipped",
+                           shipped=f"{Y}-03-08")
+        sv.set_paid(ca, freight_paid=True)                 # duty never ticked
+        r = self.value(now({"A1": 90}))                    # 50 ca + 40 new
+        c = self.ship(r, ca)
+        self.assertTrue(c["canada"])
+        self.assertEqual((c["duty_basis"], c["duty_counted"]), ("in freight", True))
+        self.assertAlmostEqual(c["freight"], 50 * 0.4)
+        self.assertAlmostEqual(c["duty"], 0.0)
+        a = r["by_asin"]["A1"]
+        self.assertEqual(a["duty_unpaid_units"], 40)       # only the new US one
+        self.assertAlmostEqual(a["duty_rate_products"], 0.0)
+        self.assertIn(((True, True)), [(g["freight_paid"], g["duty_paid"])
+                                       for g in r["by_status"]])
+        sv.set_actual(ca, "freight", 25.0)                 # the bill, duty included
+        self.assertAlmostEqual(self.ship(self.value(now({"A1": 90})), ca)["freight"], 25.0)
+        sv.set_paid(ca, freight_paid=False)                # not paid: neither counts
+        r = self.value(now({"A1": 90}))
+        self.assertEqual((self.ship(r, ca)["freight"], self.ship(r, ca)["duty_counted"]),
+                         (0.0, False))
+
+    def test_is_canada(self):
+        self.assertTrue(sv.is_canada("CA", "anything"))
+        self.assertTrue(sv.is_canada("FBA", "XY CA APR - FBA1"))
+        self.assertTrue(sv.is_canada("", "to Canada"))
+        self.assertFalse(sv.is_canada("FBA", "XY FBA MAR - FBA1"))
+        self.assertFalse(sv.is_canada("US", "CA warehouse"))
+        self.assertFalse(sv.is_canada("FBA", "CALIFORNIA"))
 
     def test_sales_come_off_the_older_shipments(self):
         r = self.value(now({"A1": 50}))
@@ -229,6 +296,25 @@ class Migration(unittest.TestCase):
                     "SELECT name, freight_paid, duty_paid FROM shipments")}
                 c.close()
         self.assertEqual(got, {"in": (1, 1), "way": (0, 0), "d": (0, 0)})
+
+    def test_actual_bill_columns_are_added_empty(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "t.db")
+            with mock.patch.object(database, "DB_PATH", path):
+                database.init_db()
+                c = database.get_conn()
+                c.execute("ALTER TABLE shipments DROP COLUMN freight_actual")
+                c.execute("ALTER TABLE shipments DROP COLUMN duty_actual")
+                c.execute("INSERT INTO shipments (name, status) VALUES ('s', 'shipped')")
+                c.commit()
+                c.close()
+                database.init_db()
+                c = database.get_conn()
+                got = c.execute("SELECT freight_actual, duty_actual FROM shipments").fetchall()
+                c.close()
+        self.assertEqual([tuple(r) for r in got], [(None, None)])
 
 
 if __name__ == "__main__":
