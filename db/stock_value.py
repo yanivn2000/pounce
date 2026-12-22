@@ -14,9 +14,10 @@ whether its freight and its duty are paid (shipments.freight_paid / duty_paid).
 The stock is the Cash forecast's (cashflow_module.get_inventory_value_basis):
 the reports' stock plus shipments not in the reports yet, brought to today by
 occasions.stock_now (orders imported; the days after at the recent pace). A
-later day is a projection: the days to it at the recent pace, never selling
-units of shipments not received yet (drafts, on the way — not sellable before
-they land); what can't sell from the rest is 'short' (would run out).
+later day is a projection (_project): the days after today at the recent pace,
+each marketplace selling only from its own FBA stock — not from AWD or 3PL
+stock (it reaches FBA later) nor units of shipments not received yet; what
+can't sell is 'short' (would run out).
 
 Paid or not: the stock reports count units per product, not per shipment, so
 which units are paid for is worked out per product: the units held go to the
@@ -118,6 +119,66 @@ def _shipments(conn) -> list[dict]:
                   key=lambda s: (s["kind"] == "draft", s["date"], s["id"]), reverse=True)
 
 
+def _project(basis: dict, now: dict, ships: list, held: dict, days: int, today) -> dict:
+    """Take `days` more days of sales off `held` (in place), at the recent pace
+    (now["pace"]), the way they can really sell: each counted marketplace from
+    its own FBA stock only — the report's units less what sold since
+    (now["sold_by_key"]), less units of shipments not received yet that the
+    report already lists. AWD and 3PL stock reach FBA later; other channels
+    and marketplaces don't draw counted stock (as in stock_now).
+    Returns {days, sold, short, short_by_asin} in units."""
+    from .cashflow_module import (_MARKET_FBA, CA_FROM_US, copy_sales_from_us,
+                                  sales_key, sales_market)
+
+    def loc_of(key):
+        return "FBA_US" if key == CA_FROM_US else _MARKET_FBA.get(sales_market(key))
+
+    fba = {loc: dict(rows) for loc, rows in (basis.get("units_by_location") or {}).items()
+           if loc in _MARKET_FBA.values()}
+    for key, sold in (now.get("sold_by_key") or {}).items():
+        loc = loc_of(key)
+        if loc in fba:
+            for a, u in sold.items():
+                fba[loc][a] = fba[loc].get(a, 0) - u
+    for e in basis.get("incoming") or []:
+        if e.get("kind") == "in_transit" and e.get("status") == "arrived" \
+                and e.get("seen") and e["seen"][0] in fba:
+            for a, u in (e.get("by_asin") or {}).items():
+                fba[e["seen"][0]][a] = fba[e["seen"][0]].get(a, 0) - u
+
+    _, copies = copy_sales_from_us(basis, today)
+    keys = set(now.get("starts") or {}) | ({CA_FROM_US} if now.get("ca_from_us") else set())
+    want: dict[str, float] = {}
+    can_sell: dict[str, float] = {}
+    demand: dict[tuple, float] = {}
+    for a, by_mkt in (now.get("pace") or {}).items():
+        for mkt, rate in by_mkt.items():
+            key = sales_key(mkt, a, copies)
+            loc = loc_of(key)
+            if rate and key in keys and loc in fba:
+                demand[(loc, a)] = demand.get((loc, a), 0.0) + rate * days
+    for (loc, a), w in demand.items():
+        want[a] = want.get(a, 0.0) + w
+        can_sell[a] = can_sell.get(a, 0.0) + min(w, max(0.0, fba[loc].get(a, 0)))
+
+    # Never below the units of shipments not received yet.
+    locked: dict[str, int] = {}
+    for s in ships:
+        if s["kind"] != "received":
+            for a, u in s["by_asin"].items():
+                locked[a] = locked.get(a, 0) + u
+    out = {"days": days, "sold": 0, "short": 0, "short_by_asin": {}}
+    for a, w in want.items():
+        sold = min(int(round(can_sell[a])), max(0, held.get(a, 0) - locked.get(a, 0)))
+        held[a] = held.get(a, 0) - sold
+        out["sold"] += sold
+        short = int(round(w)) - sold
+        if short > 0:
+            out["short"] += short
+            out["short_by_asin"][a] = short
+    return out
+
+
 def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> dict:
     """The stock held on as_of (default today) priced three ways.
 
@@ -129,7 +190,7 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
                    shipments: [{name, units}], earlier_units}]  paid first,
       by_asin:   {asin: {units, unit_cost, products, freight, duty}},
       factory:   {units, products, by_sku: [{sku, name, units, unit_cost, products}]},
-      projection: None for today, else {to, sold, short, short_by_asin} (units),
+      projection: None for today, else {to, days, sold, short, short_by_asin} (units),
       now:       the stock_now result to today (for its notes), basis
     }
     as_of before today counts as today."""
@@ -145,7 +206,6 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
     try:
         basis = basis if basis is not None else get_inventory_value_basis(conn)
         now = stock_now(basis, lookback_days, conn=conn, today=today)
-        later = stock_now(basis, lookback_days, conn=conn, today=day) if day > today else None
         rates = get_rates(conn)
         ships = _shipments(conn)
     finally:
@@ -162,23 +222,9 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
                 for a in set(r["onhand"]) | set(r["drafts"])}
     held = total(now)
     projection = None
-    if later is not None:
-        # Units of shipments not received yet don't sell before they land.
-        locked: dict[str, int] = {}
-        for s in ships:
-            if s["kind"] != "received":
-                for a, u in s["by_asin"].items():
-                    locked[a] = locked.get(a, 0) + u
-        held_later = total(later)
-        projection = {"to": day.isoformat(), "sold": 0, "short": 0, "short_by_asin": {}}
-        for a in list(held):
-            pace_sold = max(0, held[a] - held_later.get(a, 0))
-            sold = min(pace_sold, max(0, held[a] - locked.get(a, 0)))
-            held[a] -= sold
-            projection["sold"] += sold
-            if pace_sold > sold:
-                projection["short"] += pace_sold - sold
-                projection["short_by_asin"][a] = pace_sold - sold
+    if day > today:
+        projection = _project(basis, now, ships, held, (day - today).days, today)
+        projection["to"] = day.isoformat()
 
     for s in ships:
         s["held"] = {}

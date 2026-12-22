@@ -19,10 +19,19 @@ from tests.test_shipments_on_the_way import Base, Y
 TODAY = dt.date.today()
 
 
-def now(onhand, drafts=None):
+def now(onhand, drafts=None, pace=None, sold=None, ca_from_us=None):
     return {"onhand": dict(onhand), "drafts": dict(drafts or {}), "daily": {},
-            "starts": {}, "imported_to": {}, "est_days": {}, "left_out": [],
-            "no_orders": [], "ca_from_us": None}
+            "starts": {"amazon.com": "x", "amazon.ca": "x"}, "imported_to": {},
+            "est_days": {}, "left_out": [], "no_orders": [], "ca_from_us": ca_from_us,
+            "pace": dict(pace or {}), "sold_by_key": dict(sold or {})}
+
+
+def basis(fba_us=0, awd_us=0, fba_ca=0, copies=(), incoming=()):
+    d = TODAY.isoformat()
+    return {"stale": [], "location_dates": {"FBA_US": d, "AWD_US": d, "FBA_CA": d},
+            "units_by_location": {"FBA_US": {"A1": fba_us}, "AWD_US": {"A1": awd_us},
+                                  "FBA_CA": {"A1": fba_ca}},
+            "ca_copies": list(copies), "incoming": list(incoming)}
 
 
 class StockValue(Base):
@@ -38,10 +47,9 @@ class StockValue(Base):
                                  shipped=f"{Y}-03-05")
         sv.set_paid(self.old, freight_paid=True, duty_paid=True)
 
-    def value(self, held, later=None, as_of=None):
-        side = [held] + ([later] if later is not None else [])
-        with mock.patch("db.occasions.stock_now", side_effect=side):
-            return sv.stock_value(as_of=as_of, conn=self.conn, basis={"stale": []})
+    def value(self, held, as_of=None, b=None):
+        with mock.patch("db.occasions.stock_now", return_value=held):
+            return sv.stock_value(as_of=as_of, conn=self.conn, basis=b or basis())
 
     def ship(self, r, sid):
         return next(s for s in r["shipments"] if s["id"] == sid)
@@ -96,15 +104,52 @@ class StockValue(Base):
         r = self.value(now({"A1": 160}))
         self.assertEqual((r["freight"], r["duty"]), (0.0, 0.0))
 
-    def test_projection_never_sells_a_shipment_not_received(self):
-        later_day = TODAY + dt.timedelta(days=9)
-        # At the pace, 150 of the 160 would sell; only the 120 received can.
-        r = self.value(now({"A1": 160}), later=now({"A1": 10}), as_of=later_day)
-        self.assertEqual(r["projection"]["sold"], 120)
-        self.assertEqual(r["projection"]["short"], 30)
-        self.assertEqual(r["units"], 40)
+    # Projection: 9 days after today. Stock 160 = FBA US 90 + AWD 30 + the
+    # new shipment's 40 (on the way).
+    LATER = TODAY + dt.timedelta(days=9)
+
+    def test_projection_sells_from_fba_at_the_pace(self):
+        r = self.value(now({"A1": 160}, pace={"A1": {"amazon.com": 5}}), as_of=self.LATER,
+                       b=basis(fba_us=90, awd_us=30))
+        self.assertEqual((r["projection"]["sold"], r["projection"]["short"]), (45, 0))
+        self.assertEqual(r["units"], 115)
+        self.assertEqual(r["as_of"], self.LATER.isoformat())
+
+    def test_projection_never_sells_awd_or_a_shipment_not_received(self):
+        r = self.value(now({"A1": 160}, pace={"A1": {"amazon.com": 20}}), as_of=self.LATER,
+                       b=basis(fba_us=90, awd_us=30))
+        self.assertEqual((r["projection"]["sold"], r["projection"]["short"]), (90, 90))
+        self.assertEqual(r["units"], 70)                       # AWD 30 + the new 40
         self.assertEqual(self.ship(r, self.new)["units"], 40)
-        self.assertEqual(r["as_of"], later_day.isoformat())
+
+    def test_projection_starts_from_fba_less_what_sold_since_the_report(self):
+        r = self.value(now({"A1": 160}, pace={"A1": {"amazon.com": 20}},
+                           sold={"amazon.com": {"A1": 70}}),
+                       as_of=self.LATER, b=basis(fba_us=90, awd_us=30))
+        self.assertEqual(r["projection"]["sold"], 20)
+
+    def test_each_marketplace_sells_its_own_fba_stock(self):
+        # Canada sells only FBA CA's 10; US sells from FBA US
+        r = self.value(now({"A1": 160}, pace={"A1": {"amazon.com": 1, "amazon.ca": 5}}),
+                       as_of=self.LATER, b=basis(fba_us=80, fba_ca=10, awd_us=30))
+        self.assertEqual((r["projection"]["sold"], r["projection"]["short"]), (9 + 10, 35))
+
+    def test_canada_copies_sell_from_fba_us(self):
+        r = self.value(now({"A1": 160}, pace={"A1": {"amazon.ca": 5}}, ca_from_us="x"),
+                       as_of=self.LATER, b=basis(fba_us=90, awd_us=30, copies=["A1"]))
+        self.assertEqual((r["projection"]["sold"], r["projection"]["short"]), (45, 0))
+
+    def test_other_channels_dont_draw_counted_stock(self):
+        r = self.value(now({"A1": 160}, pace={"A1": {"Non-Amazon US": 5, "amazon.de": 5}}),
+                       as_of=self.LATER, b=basis(fba_us=90, awd_us=30))
+        self.assertEqual(r["projection"]["sold"], 0)
+
+    def test_inbound_of_a_shipment_not_received_doesnt_sell(self):
+        inc = [{"kind": "in_transit", "status": "arrived", "seen": ("FBA_US", "x"),
+                "by_asin": {"A1": 40}}]
+        r = self.value(now({"A1": 160}, pace={"A1": {"amazon.com": 20}}), as_of=self.LATER,
+                       b=basis(fba_us=130, awd_us=30, incoming=inc))
+        self.assertEqual(r["projection"]["sold"], 90)
 
     def test_today_has_no_projection(self):
         r = self.value(now({"A1": 160}))

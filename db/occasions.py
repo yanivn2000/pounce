@@ -256,7 +256,8 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
     today: the day to bring the stock to (default today); a later day is a
     projection — the days after the last imported one at the recent pace.
 
-    Returns {onhand, drafts, daily} by ASIN, plus starts / imported_to /
+    Returns {onhand, drafts, daily} by ASIN, sold_by_key {key: {asin: units}}
+    (what came off, by starts key), pace {asin: {marketplace: units/day}}, plus starts / imported_to /
     est_days (days estimated, by marketplace) / left_out / no_orders (counted
     marketplaces with no orders imported) / ca_from_us (the day Canada orders
     of copies count from, else None) for notes.
@@ -294,6 +295,7 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
                 for asin, by_mkt in units_in.items()}
 
         out: dict[str, float] = {}
+        by_key: dict[str, dict[str, float]] = {}     # the same, by starts key
         est_days: dict[str, int] = {}
         for key, start in starts.items():
             mkt = sales_market(key)
@@ -305,6 +307,8 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
                         (mkt, start.isoformat(), ends[key].isoformat())).fetchall():
                     if sales_key(mkt, asin, copies) == key:
                         out[asin] = out.get(asin, 0) + float(u or 0)
+                        by_key.setdefault(key, {})[asin] = \
+                            by_key.get(key, {}).get(asin, 0) + float(u or 0)
             # Days not imported, up to today: after the last imported day, or
             # from the report day itself when orders stop before it
             last = ends.get(key)
@@ -315,6 +319,8 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
                 for asin, by_mkt in pace.items():
                     if by_mkt.get(mkt) and sales_key(mkt, asin, copies) == key:
                         out[asin] = out.get(asin, 0) + by_mkt[mkt] * gap
+                        by_key.setdefault(key, {})[asin] = \
+                            by_key.get(key, {}).get(asin, 0) + by_mkt[mkt] * gap
             # The last imported day, before today, is partial (imported during
             # it): its orders so far count, topped up to the recent pace.
             if last is not None and start <= last < today:
@@ -329,6 +335,8 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
                         top = by_mkt[mkt] - day_u.get(asin, 0)
                         if top > 0:
                             out[asin] = out.get(asin, 0) + top
+                            by_key.setdefault(key, {})[asin] = \
+                                by_key.get(key, {}).get(asin, 0) + top
     finally:
         if own:
             conn.close()
@@ -341,6 +349,9 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
         drafts[asin] = int(round(max(0.0, r + d - o))) - onhand[asin]
     return {
         "onhand": onhand, "drafts": drafts,
+        # what came off, by starts key (CA_FROM_US = Canada orders of copies),
+        # and the pace: {asin: {marketplace: units/day}}, all channels
+        "sold_by_key": by_key, "pace": pace,
         "daily": {asin: sum(v.values()) for asin, v in pace.items()},
         # by marketplace (CA_FROM_US is drawn from the report it sells from too)
         "starts": {m: d.isoformat() for m, d in starts.items() if m != CA_FROM_US},

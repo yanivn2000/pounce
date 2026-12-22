@@ -9619,10 +9619,11 @@ if _page == "stock-value":
     _sv_proj = _svr.get("projection")
     if _sv_proj:
         st.info(
-            f"📈 Projection to {_sv_proj['to']}: {_sv_proj['sold']:,} units sell from today "
-            f"at the pace of the last {_sv_look} days."
-            + (f" {_sv_proj['short']:,} more would sell at that pace but have no stock — "
-               f"units of shipments not received yet don't sell before they land."
+            f"📈 Projection to {_sv_proj['to']}: {_sv_proj['sold']:,} units sell in the "
+            f"{_sv_proj['days']} days after today, at the pace of the last {_sv_look} days, "
+            f"each marketplace from its own FBA stock (AWD and 3PL stock reach FBA later; "
+            f"shipments not received yet don't sell)."
+            + (f" {_sv_proj['short']:,} more would sell at that pace but FBA runs out."
                if _sv_proj["short"] else "")
             + " A pace measured before a holiday peak overstates the days after it.")
     if not (_svr["rates"]["freight_per_unit"] or _svr["rates"]["duty_pct"]):

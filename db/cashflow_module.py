@@ -1116,7 +1116,8 @@ def get_inventory_value_basis(conn) -> dict:
     """What the Cash Forecast's stock value starts from.
 
     On hand: available + inbound, each location at its own latest report
-    (manual locations: each ASIN's latest entry). FBA 'reserved' is left out
+    (manual locations: each ASIN's latest entry); units_by_location =
+    {loc: {asin: units}} of what is counted. FBA 'reserved' is left out
     (out['reserved']): it is mostly customer orders placed before the report
     day and not shipped yet — units already sold, while the sales taken off
     start on the report day. by_location_parts: {loc: {available, inbound,
@@ -1143,7 +1144,8 @@ def get_inventory_value_basis(conn) -> dict:
         return float(cost.get(str(asin or "").upper(), 0) or 0)
 
     out = {"snapshot_date": None, "onhand_value": 0.0, "onhand_units": 0,
-           "units_by_asin": {}, "by_location": {}, "location_dates": {},
+           "units_by_asin": {}, "units_by_location": {}, "by_location": {},
+           "location_dates": {},
            "narf": {"asins": [], "units": 0, "value": 0.0},
            "stale": [], "incoming": [], "incoming_value": 0.0, "incoming_units_by_asin": {},
            "draft_value": 0.0, "transit_value": 0.0,
@@ -1236,6 +1238,8 @@ def get_inventory_value_basis(conn) -> dict:
             out["onhand_value"] += units * uc(a)
             out["onhand_units"] += int(units)
             out["units_by_asin"][a] = out["units_by_asin"].get(a, 0) + units
+            _ul = out["units_by_location"].setdefault(loc, {})
+            _ul[a] = _ul.get(a, 0) + units
             out["by_location"][loc] = out["by_location"].get(loc, 0.0) + units * uc(a)
             for k, u in zip(("available", "inbound", "reserved"), v):
                 parts[k] += u * uc(a)
