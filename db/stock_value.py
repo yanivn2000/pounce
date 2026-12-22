@@ -18,11 +18,14 @@ later day is a projection: the days to it at the recent pace, never selling
 units of shipments not received yet (drafts, on the way — not sellable before
 they land); what can't sell from the rest is 'short' (would run out).
 
-Which shipment the units held belong to: the newest shipments are taken as
-what is still held (the oldest units sell first). Per product, the units held
-go to the shipments carrying it, newest first (drafts, then by the day
-shipped), each up to its own units; what is left — stock from before the
-shipments listed — counts as freight and duty paid.
+Paid or not: the stock reports count units per product, not per shipment, so
+which units are paid for is worked out per product: the units held go to the
+shipments carrying it, newest first (drafts, then by the day shipped), each up
+to its own units — a shipment not received yet is held in full, a received
+one's units are the last of the product to sell. What is left — stock from
+before the shipments listed — counts as freight and duty paid. by_status sums
+the stock by (freight paid, duty paid); the split between paid shipments
+doesn't change the amounts.
 
 Stock at the factory (productions not in any shipment, Supply › Ready to ship)
 is shown on its own: not shipped, so no freight or duty.
@@ -122,6 +125,8 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
       as_of, rates, products, freight, duty, units,
       shipments: [shipment dict + held {asin: units}, units, products, freight, duty],
       earlier:   {units, products, freight, duty, by_asin}  (before the shipments listed),
+      by_status: [{freight_paid, duty_paid, units, products, freight, duty,
+                   shipments: [{name, units}], earlier_units}]  paid first,
       by_asin:   {asin: {units, unit_cost, products, freight, duty}},
       factory:   {units, products, by_sku: [{sku, name, units, unit_cost, products}]},
       projection: None for today, else {to, sold, short, short_by_asin} (units),
@@ -220,6 +225,23 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
         e["freight"] += f
         e["duty"] += d
 
+    # Stock by payment status: (freight paid, duty paid) → amounts, and the
+    # shipments in it (the earlier stock has none).
+    groups: dict[tuple, dict] = {}
+    for key, name, part in ([((s["freight_paid"], s["duty_paid"]), s["name"], s)
+                             for s in ships if s["units"]]
+                            + ([((True, True), None, e)] if e["units"] else [])):
+        g = groups.setdefault(key, {"freight_paid": key[0], "duty_paid": key[1], "units": 0,
+                                    "products": 0.0, "freight": 0.0, "duty": 0.0,
+                                    "shipments": [], "earlier_units": 0})
+        for k in ("units", "products", "freight", "duty"):
+            g[k] += part[k]
+        if name is None:
+            g["earlier_units"] += part["units"]
+        else:
+            g["shipments"].append({"name": name, "units": part["units"]})
+    by_status = sorted(groups.values(), key=lambda g: (not g["freight_paid"], not g["duty_paid"]))
+
     from .shipments import get_stock_to_be_shipped
     factory = {"units": 0, "products": 0.0, "by_sku": []}
     for r in get_stock_to_be_shipped():
@@ -236,5 +258,6 @@ def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> d
     return {"as_of": day.isoformat(),
             "rates": rates, "units": int(tot("units")), "products": tot("products"),
             "freight": tot("freight"), "duty": tot("duty"),
-            "shipments": ships, "earlier": e, "by_asin": by_asin, "factory": factory,
+            "shipments": ships, "earlier": e, "by_status": by_status,
+            "by_asin": by_asin, "factory": factory,
             "projection": projection, "now": now, "basis": basis}

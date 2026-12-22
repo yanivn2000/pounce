@@ -73,6 +73,22 @@ class StockValue(Base):
         r = self.value(now({"A1": 40}))
         self.assertAlmostEqual(r["duty"], 40 * 2.0 * 0.20)
 
+    def test_by_status_splits_paid_from_not_paid(self):
+        r = self.value(now({"A1": 160}))
+        self.assertEqual([(g["freight_paid"], g["duty_paid"]) for g in r["by_status"]],
+                         [(True, True), (False, False)])         # paid first
+        paid, unpaid = r["by_status"]
+        self.assertEqual((paid["units"], paid["earlier_units"]), (120, 20))
+        self.assertEqual(paid["shipments"], [{"name": "old", "units": 100}])
+        self.assertEqual(unpaid["shipments"], [{"name": "new", "units": 40}])
+        self.assertAlmostEqual(unpaid["products"], 40 * 2.0)
+        self.assertEqual((unpaid["freight"], unpaid["duty"]), (0.0, 0.0))
+        self.assertAlmostEqual(sum(g["products"] for g in r["by_status"]), r["products"])
+        sv.set_paid(self.new, freight_paid=True)
+        r = self.value(now({"A1": 160}))
+        self.assertEqual([(g["freight_paid"], g["duty_paid"]) for g in r["by_status"]],
+                         [(True, True), (True, False)])
+
     def test_rates_unset_mean_zero(self):
         self.conn.execute("DELETE FROM app_settings WHERE key LIKE 'stock_value_%'")
         self.conn.commit()

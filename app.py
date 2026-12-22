@@ -9615,8 +9615,7 @@ if _page == "stock-value":
         f"yet) plus shipments not in the reports yet, less what sold since each report's "
         f"day" + (f" (orders imported to {_sv_imp})" if _sv_imp else "")
         + f"; days not imported yet at the pace of the last {_sv_look} days. "
-        f"Unit cost as in the Cash forecast. Which shipment the units belong to: the "
-        f"newest shipments are taken as what is still held (oldest units sell first).")
+        f"Unit cost as in the Cash forecast.")
     _sv_proj = _svr.get("projection")
     if _sv_proj:
         st.info(
@@ -9636,8 +9635,40 @@ if _page == "stock-value":
                    f"count: {_sv_st['units']:,} units left out. Upload a fresh report in "
                    f"{_nav_where('stock-upload')}.")
 
-    # ── By shipment: paid flags ──
-    st.subheader("By shipment")
+    # ── Paid or not ──
+    st.subheader("Paid or not")
+    _sv_mark = lambda b: "✅ Paid" if b else "❌ Not paid"
+    _sv_all_paid = all(g["freight_paid"] and g["duty_paid"] for g in _svr["by_status"])
+    _sv_bs = pd.DataFrame([{
+        "Freight": _sv_mark(g["freight_paid"]),
+        "Duty": _sv_mark(g["duty_paid"]),
+        "Units": int(g["units"]),
+        "Products ($)": round(g["products"], 2),
+        "Freight ($)": round(g["freight"], 2),
+        "Duty ($)": round(g["duty"], 2),
+        "Total ($)": round(g["products"] + g["freight"] + g["duty"], 2),
+        "Stock": (("All the stock" if _sv_all_paid else "The rest of the stock")
+                  if g["freight_paid"] and g["duty_paid"]
+                  else " · ".join(f"{x['name']} ({x['units']:,})" for x in g["shipments"])),
+    } for g in _svr["by_status"]])
+    if _sv_bs.empty:
+        st.caption("No stock held.")
+    else:
+        st.dataframe(_sv_bs, hide_index=True, use_container_width=True, column_config={
+            "Units": st.column_config.NumberColumn(format="%d"),
+            "Products ($)": st.column_config.NumberColumn(format="$%.2f"),
+            "Freight ($)": st.column_config.NumberColumn(format="$%.2f"),
+            "Duty ($)": st.column_config.NumberColumn(format="$%.2f"),
+            "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
+        })
+    st.caption(
+        "The stock reports count units per product, not per shipment. So per product: a "
+        "shipment not paid is counted in full while it is on the way (its units can't sell "
+        "before they land); once received, its units are the last of that product to sell. "
+        "All other stock of the product is from shipments that are paid, or older.")
+
+    # ── Shipments: tick what is paid ──
+    st.subheader("Shipments — tick what is paid")
     _sv_kind = {"received": "🟢 Received", "on_the_way": "🚢 On the way", "draft": "📝 Draft"}
     _sv_ships = _svr["shipments"]
     _sv_df = pd.DataFrame([{
@@ -9645,12 +9676,9 @@ if _page == "stock-value":
         "Shipment": s["name"],
         "Status": _sv_kind.get(s["kind"], s["kind"]),
         "Shipped": s["date"] if s["kind"] != "draft" else "",
-        "Units held": int(s["units"]),
-        "Products ($)": round(s["products"], 2),
+        "Units shipped": int(sum(s["by_asin"].values())),
         "Freight paid": bool(s["freight_paid"]),
         "Duty paid": bool(s["duty_paid"]),
-        "Freight ($)": round(s["freight"], 2),
-        "Duty ($)": round(s["duty"], 2),
     } for s in _sv_ships])
     if _sv_df.empty:
         st.caption("No shipments yet.")
@@ -9662,10 +9690,7 @@ if _page == "stock-value":
             column_order=[c for c in _sv_df.columns if c != "_id"],
             disabled=[c for c in _sv_df.columns if c not in ("Freight paid", "Duty paid")],
             column_config={
-                "Units held": st.column_config.NumberColumn(format="%d"),
-                "Products ($)": st.column_config.NumberColumn(format="$%.2f"),
-                "Freight ($)": st.column_config.NumberColumn(format="$%.2f"),
-                "Duty ($)": st.column_config.NumberColumn(format="$%.2f"),
+                "Units shipped": st.column_config.NumberColumn(format="%d"),
                 "Freight paid": st.column_config.CheckboxColumn(
                     help="Tick when this shipment's freight is paid."),
                 "Duty paid": st.column_config.CheckboxColumn(
@@ -9680,12 +9705,6 @@ if _page == "stock-value":
                 _sv_changed = True
         if _sv_changed:
             st.rerun()
-    _sv_e = _svr["earlier"]
-    if _sv_e["units"]:
-        st.caption(
-            f"Plus **stock from before the shipments listed**: {_sv_e['units']:,} units, "
-            f"${_sv_e['products']:,.2f} products, ${_sv_e['freight']:,.2f} freight, "
-            f"${_sv_e['duty']:,.2f} duty — counted as freight and duty paid.")
     _sv_f = _svr["factory"]
     if _sv_f["units"]:
         st.caption(
