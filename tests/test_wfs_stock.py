@@ -7,6 +7,7 @@ Run from the repo root:  python3 -m unittest tests.test_wfs_stock
 Synthetic products and a synthetic calendar on a temporary DB.
 """
 import io
+from datetime import date, timedelta
 
 import openpyxl
 
@@ -90,7 +91,7 @@ class WfsInBasis(Base):
         self.assertEqual(self.entry(self.basis(), sid)["status"], "counted")
 
     def test_the_runway_counts_no_wfs_stock(self):
-        from db.occasions import amazon_basis
+        from db.cashflow_module import amazon_basis
         self.reports_now()
         import_wfs_report(report([("S1", 30, 0, 0, 0), ("S2", 5, 0, 0, 0)]), f"{Y}-03-10")
         b = self.basis()
@@ -100,6 +101,50 @@ class WfsInBasis(Base):
         self.assertEqual(b["units_by_location"]["WFS_US"], {"A1": 30, "A2": 5})   # untouched
         plain = {"units_by_asin": {"A1": 3}, "units_by_location": {"FBA_US": {"A1": 3}}}
         self.assertIs(amazon_basis(plain), plain)          # no WFS: the same basis
+
+    def test_a_draft_to_walmart_is_no_amazon_cover(self):
+        self.reports_now()
+        import_wfs_report(report([("S1", 30, 0, 0, 0)]), f"{Y}-03-10")
+        self.shipment("Walmart spring", "US", f"{Y}-03-11", {"S1": 100})
+        b = self.basis()
+        self.assertEqual(b["incoming_units_by_asin"], {"A1": 1000})          # value: counted
+        a = cf.amazon_basis(b)
+        self.assertEqual(a["incoming_units_by_asin"], {})                    # Amazon: not cover
+        self.assertEqual([e for e in a["incoming"] if e.get("to_wfs")], [])
+        self.assertNotIn("WFS_US", a["units_by_location"])
+
+    def test_wfs_is_counted_however_old_its_report(self):
+        import_wfs_report(report([("S1", 30, 0, 0, 0)]), f"{Y}-02-01")
+        self.reports_now()                                  # Amazon round 5 weeks later
+        b = self.basis()
+        self.assertEqual(b["units_by_location"]["WFS_US"], {"A1": 30})
+        self.assertNotIn("WFS_US", [x["location"] for x in b["stale"]])
+
+    def test_walmart_reserved_is_not_amazons(self):
+        self.reports_now()
+        import_wfs_report(report([("S1", 30, 7, 0, 0)]), f"{Y}-03-10")
+        self.assertEqual(self.basis()["reserved"]["units"], 0)
+
+    def test_amazon_sales_never_come_off_walmart_stock(self):
+        from db.occasions import stock_now
+        today = date.today()
+        day = (today - timedelta(days=5)).isoformat()
+        self.report("FBA_US", day, {"A1": (100, 0, 0)})
+        self.report("AWD_US", day, {"A1": (50, 0, 0)})
+        import_wfs_report(report([("S1", 300, 0, 0, 0)]), day)
+        self.conn.execute(
+            "INSERT INTO orders (order_id, order_date, asin, marketplace, quantity, order_status) "
+            "VALUES ('T-1', ?, 'A1', 'amazon.com', 200, 'Shipped')",
+            ((today - timedelta(days=4)).isoformat(),))
+        self.conn.execute(
+            "INSERT INTO orders (order_id, order_date, asin, marketplace, quantity, order_status) "
+            "VALUES ('T-2', ?, 'A1', 'amazon.com', 0, 'Shipped')", (today.isoformat(),))
+        self.conn.commit()
+        b = self.basis()
+        now = stock_now(b, conn=self.conn, today=today)
+        self.assertEqual(now["onhand"]["A1"], 300)          # Amazon's 150 sold out; WFS whole
+        self.assertEqual(stock_now(cf.amazon_basis(b), conn=self.conn,
+                                   today=today)["onhand"].get("A1", 0), 0)
 
     def test_goes_to_wfs(self):
         self.assertTrue(cf.goes_to_wfs("WFS - APR", None))

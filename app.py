@@ -1311,8 +1311,8 @@ if _page == "stock-outs":
 # TAB — OCCASIONS (Occasion Runway)
 # ══════════════════════════════════════════════════════════════════════════════
 if _page == "occasions":
-    from db.occasions import (build_occasion_runway, stock_now, amazon_basis, NOT_FOR_AMAZON,
-                              _REGION_FLAG, OCCASIONS)
+    from db.occasions import build_occasion_runway, stock_now, _REGION_FLAG, OCCASIONS
+    from db.cashflow_module import amazon_basis, NOT_FOR_AMAZON
     from db.stockouts import SEASON_CUTOFF as _OC_SEASON_CUTOFF
 
     _oc1, _oc2, _oc3 = st.columns(3)
@@ -2060,7 +2060,7 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
                 _twice = 0.0
                 for _e in _ob["incoming"]:
                     if (_e["kind"] == "draft" and _e["status"] == "arrived" and _e.get("seen")
-                            and _e["seen"][0] in ("AWD_US", "AWD_CN", "3PL_UK")
+                            and _e["seen"][0] in ("AWD_US", "AWD_CN", "3PL_UK", "WFS_US")
                             and _e["name"] in _active_cols
                             and LOCATIONS[_e["seen"][0]]["label"] in _active_cols):
                         _twice += _e["value"]
@@ -2267,7 +2267,7 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
             st.rerun()
 
         # SKU → ASIN mapping
-        with st.expander("🔗 SKU → ASIN Mapping (for SPM)"):
+        with st.expander("🔗 SKU → ASIN Mapping (for SPM and Walmart)"):
             _conn_map = get_conn()
             _map_df = pd.read_sql_query("SELECT sku, asin, title FROM sku_asin_map WHERE source != 'FBA_US' OR source IS NULL ORDER BY sku", _conn_map)
             _conn_map.close()
@@ -2303,7 +2303,8 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
             if _wfs_msg["unmapped"]:
                 st.warning(f"⚠️ {len(_wfs_msg['unmapped'])} SKUs not in the catalog: "
                            + ", ".join(_wfs_msg["unmapped"])
-                           + f". Add them in {_nav_where('products')} (or map them below), "
+                           + f". Add them in {_nav_where('products')} (or map them in "
+                             f"'SKU → ASIN Mapping' above, under SPM), "
                              f"then re-import.")
         _wfs_f = st.file_uploader("Walmart WFS inventory report", type=["xlsx", "csv", "txt"],
                                   key="wfs_upload")
@@ -9780,9 +9781,12 @@ if _page == "stock-value":
         })
         _sv_fpu = int(_sv_pdf["Freight paid (units)"].sum())
         _sv_dpp = sum(r["duty_paid_products"] for r in _svr["by_asin"].values())
+        # the rate as stored (0.375 stays 0.375), at least 2 decimals
+        _sv_rf = f"{_sv_rate_f:,.6f}".rstrip("0")
+        _sv_rf = _sv_rf if len(_sv_rf.split(".")[1]) >= 2 else f"{_sv_rate_f:,.2f}"
         st.caption(
-            f"Check: Freight = freight-paid units × ${_sv_rate_f:,.2f} "
-            f"({_sv_fpu:,} × ${_sv_rate_f:,.2f} = ${_sv_fpu * _sv_rate_f:,.2f}). "
+            f"Check: Freight = freight-paid units × ${_sv_rf} "
+            f"({_sv_fpu:,} × ${_sv_rf} = ${_sv_fpu * _sv_rate_f:,.2f}). "
             f"Duty = {_sv_rate_d:g}% of the duty-paid units' product value "
             f"({_sv_rate_d:g}% × ${_sv_dpp:,.2f} = ${_sv_dpp * _sv_rate_d / 100:,.2f}). "
             f"Paid + not paid = Units, for freight and for duty. Where each product's units "
@@ -9797,6 +9801,7 @@ if _page == "stock-value":
                         "earlier": "🟢 Older stock"}
         _sv_yn = lambda b: "✅" if b else "❌"
         _sv_parts = pd.DataFrame([{
+            "ASIN": a,
             "SKU": _sv_names.get(a, ("", ""))[0],
             "Product": _sv_names.get(a, ("", ""))[1],
             "Counted as from": p["source"],
@@ -9820,8 +9825,8 @@ if _page == "stock-value":
                 "and what is left to older shipments (paid). A row names the shipment the "
                 "units are counted against, not where they are now; among received "
                 "shipments that are all paid, which one is named changes no number.")
-            _sv_parts = _sv_parts.sort_values(["_total", "SKU"], ascending=[False, True]) \
-                .drop(columns="_total")
+            _sv_parts = _sv_parts.sort_values(["_total", "ASIN"], ascending=[False, True],
+                                              kind="stable").drop(columns="_total")
             st.dataframe(_sv_parts, hide_index=True, use_container_width=True, column_config={
                 "Units": st.column_config.NumberColumn(format="%d"),
                 "Products ($)": st.column_config.NumberColumn(format="$%.2f"),

@@ -243,7 +243,11 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
     • other marketplaces and channels are not taken off — no counted location
       holds their stock;
     • what an ASIN sells beyond its reported units comes off its drafts (they
-      must have arrived), never below 0.
+      must have arrived), never below 0;
+    • Walmart's part (cashflow_module.walmart_part: WFS stock and shipments to
+      Walmart) is never drawn — Amazon sales come off the rest, and it is
+      added back as it is (Walmart sales aren't imported). Pass
+      amazon_basis(basis) to leave it out altogether (the runway).
 
     "drafts" here = the shipments not in the reports yet that the Cash forecast
     counts: drafts and shipments on the way (basis["incoming_units_by_asin"]).
@@ -263,7 +267,12 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
     of copies count from, else None) for notes.
     """
     from .cashflow_module import (sales_starts, orders_imported_to, _SOLD_SQL,
-                                  copy_sales_from_us, sales_key, sales_market, CA_FROM_US)
+                                  copy_sales_from_us, sales_key, sales_market, CA_FROM_US,
+                                  walmart_part, amazon_basis)
+    # Walmart's part (WFS stock, shipments to Walmart) never sells on Amazon:
+    # Amazon sales come off the rest, and it is added back as it is.
+    w_units, w_incoming = walmart_part(basis)
+    basis = amazon_basis(basis)
     own = conn is None
     conn = conn or get_conn()
     today = today or _dt.date.today()
@@ -347,6 +356,10 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
         r, d, o = units.get(asin, 0), drafted.get(asin, 0), out.get(asin, 0)
         onhand[asin] = int(round(max(0.0, r - o)))
         drafts[asin] = int(round(max(0.0, r + d - o))) - onhand[asin]
+    for asin, u in w_units.items():
+        onhand[asin] = onhand.get(asin, 0) + int(round(u))
+    for asin, u in w_incoming.items():
+        drafts[asin] = drafts.get(asin, 0) + int(round(u))
     return {
         "onhand": onhand, "drafts": drafts,
         # what came off, by starts key (CA_FROM_US = Canada orders of copies),
@@ -360,30 +373,6 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> di
         "est_days": est_days, "left_out": left_out,
         "no_orders": sorted({sales_market(m) for m in starts if m not in ends}),
     }
-
-
-# Stock that never sells on Amazon (Walmart's WFS): part of the stock value,
-# but no cover for Amazon sales — and Walmart's own sales aren't imported.
-NOT_FOR_AMAZON = ("WFS_US",)
-
-
-def amazon_basis(basis: dict) -> dict:
-    """basis with NOT_FOR_AMAZON locations' units taken out of units_by_asin:
-    the stock that can cover Amazon sales (the runway's). The basis itself is
-    left as it is."""
-    off = [basis.get("units_by_location", {}).get(loc) for loc in NOT_FOR_AMAZON]
-    off = [o for o in off if o]
-    if not off:
-        return basis
-    units = dict(basis["units_by_asin"])
-    for by_asin in off:
-        for a, u in by_asin.items():
-            left = units.get(a, 0) - u
-            if left > 0:
-                units[a] = left
-            else:
-                units.pop(a, None)
-    return {**basis, "units_by_asin": units}
 
 
 def stock_value_now(basis: dict, conn=None, lookback_days: int = 30) -> dict:
@@ -450,6 +439,7 @@ def build_occasion_runway(lead_days: int = 130, horizon_days: int = 210,
         if not basis.get("snapshot_date"):
             return []                       # no FBA / AWD / 3PL report to date stock by
         if now is None:
+            from .cashflow_module import amazon_basis
             now = stock_now(amazon_basis(basis), sales_lookback, conn)
     finally:
         conn.close()

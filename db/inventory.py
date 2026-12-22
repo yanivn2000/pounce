@@ -734,8 +734,9 @@ def get_inventory_overview(cost_map: dict, avg_daily_sales: dict,
     # warehouse. Fold it into the AWD columns so it's counted in the column,
     # Total and Value — otherwise these units are invisible once the matching
     # manual shipment is (intentionally) excluded, and inventory is undercounted.
+    # Walmart's WFS inbound likewise (the Cash forecast counts it as stock).
     _ib_by_asin = pivot_ib.set_index("asin")
-    for _loc in AWD_LOCATIONS:
+    for _loc in AWD_LOCATIONS + ["WFS_US"]:
         if _loc in pivot.columns and _loc in _ib_by_asin.columns:
             pivot[_loc] = pivot.apply(
                 lambda r, L=_loc: int(r[L]) + int(_ib_by_asin[L].get(r["asin"], 0) or 0),

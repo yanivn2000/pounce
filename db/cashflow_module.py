@@ -717,6 +717,7 @@ def build_forecast(conn, months_ahead: int, usd_nis: float,
 # 3PL report or a manual entry doesn't move it. With none, a 3PL report sets
 # it; manual entries never do.
 _REPORT_LOCATIONS = ("FBA_US", "FBA_CA", "FBA_UK", "AWD_US")
+_FBA_LOCS = ("FBA_US", "FBA_CA", "FBA_UK")
 _MANUAL_LOCATIONS = ("PRODUCTION", "WH_CN")
 # Marketplace → the FBA location its sales come out of. Other marketplaces sell
 # stock no location tracks, so their sales don't draw these locations down.
@@ -1188,7 +1189,8 @@ def get_inventory_value_basis(conn) -> dict:
                 b["rows"][a] = v
         else:
             day = days[-1]
-            (counted if day >= cutoff else stale)[loc] = {"date": day, "rows": every[(loc, day)]}
+            (counted if day >= cutoff or loc in NOT_FOR_AMAZON else stale)[loc] = \
+                {"date": day, "rows": every[(loc, day)]}
 
     # Paired locations read in step (see _PAIRED_LOCATIONS).
     for up, down in _PAIRED_LOCATIONS:
@@ -1244,8 +1246,9 @@ def get_inventory_value_basis(conn) -> dict:
             out["by_location"][loc] = out["by_location"].get(loc, 0.0) + units * uc(a)
             for k, u in zip(("available", "inbound", "reserved"), v):
                 parts[k] += u * uc(a)
-            out["reserved"]["units"] += int(v[2])
-            out["reserved"]["value"] += v[2] * uc(a)
+            if loc in _FBA_LOCS:                          # Amazon's reserved only
+                out["reserved"]["units"] += int(v[2])
+                out["reserved"]["value"] += v[2] * uc(a)
     out["narf"]["asins"].sort()
     # FBA CA left out: a copy of its (older) report that a shipment to Canada
     # may have given stock of its own since sells that stock, not US stock.
@@ -1365,14 +1368,15 @@ def get_inventory_value_basis(conn) -> dict:
         value = sum(u * uc(a) for a, u in d["by_asin"].items())
         dest = (d["destination"] or "").strip().upper()
         # Only locations counted now: a report that is left out holds nothing.
-        dest_locs = (("WFS_US",) if dest == "US" and goes_to_wfs(d["name"], d.get("address"))
-                     else _DRAFT_DEST_LOCATIONS.get(dest, ()))
+        to_wfs = dest == "US" and goes_to_wfs(d["name"], d.get("address"))
+        dest_locs = ("WFS_US",) if to_wfs else _DRAFT_DEST_LOCATIONS.get(dest, ())
         locs = [loc for loc in dest_locs
                 if loc in out["location_dates"] and loc not in _MANUAL_LOCATIONS]
         entry = {"id": d["id"], "name": d["name"], "destination": d["destination"],
                  "created": d["created"], "kind": d["kind"], "shipped": d["shipped"],
                  "units": int(units), "value": value,
                  "to_spm": dest == "UK" and goes_to_spm(d["name"], d.get("address")),
+                 "to_wfs": to_wfs,
                  "by_asin": dict(d["by_asin"]),
                  "status": "counted", "seen": None, "matched_pct": 0.0}
         if units and locs and d["created"]:
@@ -1411,6 +1415,55 @@ def get_inventory_value_basis(conn) -> dict:
                 out["incoming_units_by_asin"][a] = out["incoming_units_by_asin"].get(a, 0) + u
         out["incoming"].append(entry)
     return out
+
+
+# Stock that never sells on Amazon (Walmart's WFS): counted in the stock value,
+# never drawn down by Amazon sales and no cover for them. It never moves to an
+# Amazon location either, so it is read at its latest report, whatever its age
+# (not left out as stale like the Amazon / 3PL reports read in one round).
+NOT_FOR_AMAZON = ("WFS_US",)
+
+
+def walmart_part(basis: dict) -> tuple[dict, dict]:
+    """Walmart's part of a basis: (units by ASIN at NOT_FOR_AMAZON locations,
+    units by ASIN of shipments to Walmart counted as incoming)."""
+    units: dict[str, float] = {}
+    for loc in NOT_FOR_AMAZON:
+        for a, u in ((basis.get("units_by_location") or {}).get(loc) or {}).items():
+            units[a] = units.get(a, 0) + u
+    incoming: dict[str, float] = {}
+    for e in basis.get("incoming") or []:
+        if e.get("to_wfs") and e.get("status") != "arrived":
+            for a, u in (e.get("by_asin") or {}).items():
+                incoming[a] = incoming.get(a, 0) + u
+    return units, incoming
+
+
+def amazon_basis(basis: dict) -> dict:
+    """The basis less Walmart's part (walmart_part): the stock that can cover
+    Amazon sales. units_by_asin / incoming_units_by_asin go down by it,
+    NOT_FOR_AMAZON locations leave units_by_location and shipments to Walmart
+    leave incoming. The basis itself is left as it is."""
+    units, incoming = walmart_part(basis)
+    if not units and not incoming and not any(e.get("to_wfs") for e in basis.get("incoming") or []):
+        return basis
+
+    def less(d: dict, off: dict) -> dict:
+        out = dict(d)
+        for a, u in off.items():
+            left = out.get(a, 0) - u
+            if left > 0:
+                out[a] = left
+            else:
+                out.pop(a, None)
+        return out
+
+    return {**basis,
+            "units_by_asin": less(basis.get("units_by_asin") or {}, units),
+            "incoming_units_by_asin": less(basis.get("incoming_units_by_asin") or {}, incoming),
+            "units_by_location": {loc: v for loc, v in (basis.get("units_by_location") or {}).items()
+                                  if loc not in NOT_FOR_AMAZON},
+            "incoming": [e for e in basis.get("incoming") or [] if not e.get("to_wfs")]}
 
 
 def goes_to_wfs(name, address) -> bool:
@@ -1685,8 +1738,10 @@ def get_inventory_value_forecast(conn, months_ahead: int, amazon_growth: float,
     act_end = {k: max(s, min(date.fromisoformat(imported_to[sales_market(k)]), today))
                if sales_market(k) in imported_to else s for k, s in starts.items()}
 
-    held = {a: basis["units_by_asin"].get(a, 0) + basis["incoming_units_by_asin"].get(a, 0)
-            for a in set(basis["units_by_asin"]) | set(basis["incoming_units_by_asin"])}
+    # Amazon sales are capped at the stock that can sell on Amazon (not Walmart's)
+    ab = amazon_basis(basis)
+    held = {a: ab["units_by_asin"].get(a, 0) + ab["incoming_units_by_asin"].get(a, 0)
+            for a in set(ab["units_by_asin"]) | set(ab["incoming_units_by_asin"])}
 
     # ── Actual sales ─────────────────────────────────────────────────────────
     sold: dict[str, float] = {}
