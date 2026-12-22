@@ -60,8 +60,8 @@ def get_shipments() -> list[dict]:
 def get_shipment(shipment_id: int) -> dict | None:
     conn = get_conn()
     row = conn.execute(
-        "SELECT id, name, destination, address, status, notes, updated_at, received_at "
-        "FROM shipments WHERE id=?",
+        "SELECT id, name, destination, address, status, notes, updated_at, received_at, "
+        "freight_paid, duty_paid FROM shipments WHERE id=?",
         (shipment_id,)
     ).fetchone()
     conn.close()

@@ -1245,6 +1245,17 @@ def _migrate_shipments(conn: sqlite3.Connection):
         if "received_at" not in cols:
             conn.execute("ALTER TABLE shipments ADD COLUMN received_at TEXT")
             conn.commit()
+        # Freight / duty paid for the shipment (Finance › Stock value). When the
+        # columns are added, shipments already received count as paid, the
+        # rest (on the way, drafts) as not paid yet.
+        if "freight_paid" not in cols:
+            conn.execute("ALTER TABLE shipments ADD COLUMN freight_paid INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE shipments SET freight_paid = 1 WHERE received_at IS NOT NULL")
+            conn.commit()
+        if "duty_paid" not in cols:
+            conn.execute("ALTER TABLE shipments ADD COLUMN duty_paid INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE shipments SET duty_paid = 1 WHERE received_at IS NOT NULL")
+            conn.commit()
     except Exception:
         pass
 

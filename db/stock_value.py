@@ -1,0 +1,240 @@
+"""
+db/stock_value.py — stock value with freight and duty (Finance › Stock value).
+
+Three amounts on the stock held on a day:
+
+  products  units × unit cost (the app's one unit cost,
+            productions.get_unified_unit_cost_map — supplier cost);
+  freight   freight per unit × units whose shipment's freight is paid;
+  duty      duty % × the product value of units whose shipment's duty is paid.
+
+The rates are settings (app_settings, edited on the page). Each shipment says
+whether its freight and its duty are paid (shipments.freight_paid / duty_paid).
+
+The stock is the Cash forecast's (cashflow_module.get_inventory_value_basis):
+the reports' stock plus shipments not in the reports yet, brought to today by
+occasions.stock_now (orders imported; the days after at the recent pace). A
+later day is a projection: the days to it at the recent pace, never selling
+units of shipments not received yet (drafts, on the way — not sellable before
+they land); what can't sell from the rest is 'short' (would run out).
+
+Which shipment the units held belong to: the newest shipments are taken as
+what is still held (the oldest units sell first). Per product, the units held
+go to the shipments carrying it, newest first (drafts, then by the day
+shipped), each up to its own units; what is left — stock from before the
+shipments listed — counts as freight and duty paid.
+
+Stock at the factory (productions not in any shipment, Supply › Ready to ship)
+is shown on its own: not shipped, so no freight or duty.
+"""
+from __future__ import annotations
+
+from .database import get_conn
+
+FREIGHT_KEY = "stock_value_freight_per_unit"
+DUTY_KEY = "stock_value_duty_pct"
+
+
+def get_rates(conn=None) -> dict:
+    """{"freight_per_unit": $, "duty_pct": %} — 0 until set."""
+    own = conn is None
+    conn = conn or get_conn()
+    try:
+        rows = dict(conn.execute("SELECT key, value FROM app_settings WHERE key IN (?, ?)",
+                                 (FREIGHT_KEY, DUTY_KEY)).fetchall())
+    finally:
+        if own:
+            conn.close()
+
+    def num(k) -> float:
+        try:
+            return max(0.0, float(rows.get(k) or 0))
+        except (TypeError, ValueError):
+            return 0.0
+    return {"freight_per_unit": num(FREIGHT_KEY), "duty_pct": num(DUTY_KEY)}
+
+
+def set_rates(freight_per_unit: float, duty_pct: float) -> None:
+    conn = get_conn()
+    with conn:
+        for k, v in ((FREIGHT_KEY, freight_per_unit), (DUTY_KEY, duty_pct)):
+            conn.execute("""
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, datetime('now'))
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                               updated_at = excluded.updated_at
+            """, (k, str(max(0.0, float(v or 0)))))
+    conn.close()
+
+
+def set_paid(shipment_id: int, freight_paid: bool | None = None,
+             duty_paid: bool | None = None) -> None:
+    """Mark a shipment's freight / duty paid (True) or not (False); None = leave."""
+    conn = get_conn()
+    with conn:
+        if freight_paid is not None:
+            conn.execute("UPDATE shipments SET freight_paid = ? WHERE id = ?",
+                         (1 if freight_paid else 0, shipment_id))
+        if duty_paid is not None:
+            conn.execute("UPDATE shipments SET duty_paid = ? WHERE id = ?",
+                         (1 if duty_paid else 0, shipment_id))
+    conn.close()
+
+
+def _shipments(conn) -> list[dict]:
+    """Every shipment (draft or shipped) with its units by ASIN (cartons ×
+    carton units; one catalog row per SKU), newest first: drafts, then shipped
+    ones by the day shipped."""
+    rows = conn.execute("""
+        SELECT sh.id, sh.name, sh.destination, sh.status, sh.created_at, sh.updated_at,
+               sh.received_at, sh.freight_paid, sh.duty_paid,
+               pc.asin, SUM(sl.num_cartons * COALESCE(pc.carton_units, 0))
+        FROM shipments sh
+        LEFT JOIN shipment_lines sl ON sl.shipment_id = sh.id
+        LEFT JOIN (SELECT UPPER(sku) AS usku, MAX(UPPER(asin)) AS asin,
+                          MAX(carton_units) AS carton_units
+                   FROM products_catalog WHERE COALESCE(sku, '') <> ''
+                   GROUP BY UPPER(sku)) pc ON pc.usku = UPPER(sl.sku)
+        WHERE sh.status IN ('draft', 'shipped')
+        GROUP BY sh.id, pc.asin
+    """).fetchall()
+    out: dict[int, dict] = {}
+    for (sid, name, dest, status, created, updated, received, fpaid, dpaid,
+         asin, units) in rows:
+        shipped = status == "shipped"
+        s = out.setdefault(sid, {
+            "id": sid, "name": name, "destination": dest,
+            "kind": ("received" if received else "on_the_way") if shipped else "draft",
+            "date": ((updated if shipped else created) or "")[:10],
+            "received": (received or "")[:10] or None,
+            "freight_paid": bool(fpaid), "duty_paid": bool(dpaid),
+            "by_asin": {}})
+        if asin and units:
+            s["by_asin"][asin] = s["by_asin"].get(asin, 0) + int(units)
+    return sorted(out.values(),
+                  key=lambda s: (s["kind"] == "draft", s["date"], s["id"]), reverse=True)
+
+
+def stock_value(as_of=None, lookback_days: int = 30, conn=None, basis=None) -> dict:
+    """The stock held on as_of (default today) priced three ways.
+
+    Returns {
+      as_of, rates, products, freight, duty, units,
+      shipments: [shipment dict + held {asin: units}, units, products, freight, duty],
+      earlier:   {units, products, freight, duty, by_asin}  (before the shipments listed),
+      by_asin:   {asin: {units, unit_cost, products, freight, duty}},
+      factory:   {units, products, by_sku: [{sku, name, units, unit_cost, products}]},
+      projection: None for today, else {to, sold, short, short_by_asin} (units),
+      now:       the stock_now result to today (for its notes), basis
+    }
+    as_of before today counts as today."""
+    import datetime as _dt
+    from .cashflow_module import get_inventory_value_basis
+    from .occasions import stock_now
+    from .productions import get_unified_unit_cost_map
+
+    today = _dt.date.today()
+    day = max(as_of or today, today)
+    own = conn is None
+    conn = conn or get_conn()
+    try:
+        basis = basis if basis is not None else get_inventory_value_basis(conn)
+        now = stock_now(basis, lookback_days, conn=conn, today=today)
+        later = stock_now(basis, lookback_days, conn=conn, today=day) if day > today else None
+        rates = get_rates(conn)
+        ships = _shipments(conn)
+    finally:
+        if own:
+            conn.close()
+    cost = get_unified_unit_cost_map()
+
+    def uc(a) -> float:
+        return float(cost.get(str(a).upper(), 0) or 0)
+
+    fr, dp = rates["freight_per_unit"], rates["duty_pct"] / 100.0
+    def total(r) -> dict:
+        return {a: r["onhand"].get(a, 0) + r["drafts"].get(a, 0)
+                for a in set(r["onhand"]) | set(r["drafts"])}
+    held = total(now)
+    projection = None
+    if later is not None:
+        # Units of shipments not received yet don't sell before they land.
+        locked: dict[str, int] = {}
+        for s in ships:
+            if s["kind"] != "received":
+                for a, u in s["by_asin"].items():
+                    locked[a] = locked.get(a, 0) + u
+        held_later = total(later)
+        projection = {"to": day.isoformat(), "sold": 0, "short": 0, "short_by_asin": {}}
+        for a in list(held):
+            pace_sold = max(0, held[a] - held_later.get(a, 0))
+            sold = min(pace_sold, max(0, held[a] - locked.get(a, 0)))
+            held[a] -= sold
+            projection["sold"] += sold
+            if pace_sold > sold:
+                projection["short"] += pace_sold - sold
+                projection["short_by_asin"][a] = pace_sold - sold
+
+    for s in ships:
+        s["held"] = {}
+    earlier: dict[str, int] = {}
+    for a, units in held.items():
+        left = int(units)
+        for s in ships:
+            if left <= 0:
+                break
+            take = min(left, s["by_asin"].get(a, 0))
+            if take > 0:
+                s["held"][a] = take
+                left -= take
+        if left > 0:
+            earlier[a] = left
+
+    by_asin: dict[str, dict] = {}
+
+    def add(a, units, f_paid, d_paid) -> tuple[float, float, float]:
+        p = units * uc(a)
+        f = units * fr if f_paid else 0.0
+        d = p * dp if d_paid else 0.0
+        r = by_asin.setdefault(a, {"units": 0, "unit_cost": uc(a), "products": 0.0,
+                                   "freight": 0.0, "duty": 0.0})
+        r["units"] += units
+        r["products"] += p
+        r["freight"] += f
+        r["duty"] += d
+        return p, f, d
+
+    for s in ships:
+        s["units"], s["products"], s["freight"], s["duty"] = 0, 0.0, 0.0, 0.0
+        for a, u in s["held"].items():
+            p, f, d = add(a, u, s["freight_paid"], s["duty_paid"])
+            s["units"] += u
+            s["products"] += p
+            s["freight"] += f
+            s["duty"] += d
+    e = {"units": 0, "products": 0.0, "freight": 0.0, "duty": 0.0, "by_asin": earlier}
+    for a, u in earlier.items():
+        p, f, d = add(a, u, True, True)
+        e["units"] += u
+        e["products"] += p
+        e["freight"] += f
+        e["duty"] += d
+
+    from .shipments import get_stock_to_be_shipped
+    factory = {"units": 0, "products": 0.0, "by_sku": []}
+    for r in get_stock_to_be_shipped():
+        u = int(r.get("# Units") or 0)
+        if u <= 0:
+            continue
+        v = float(r.get("Product Cost ($)") or 0) + float(r.get("Service Cost ($)") or 0)
+        factory["by_sku"].append({"sku": r["SKU"], "name": r.get("Product") or "",
+                                  "units": u, "unit_cost": v / u, "products": v})
+        factory["units"] += u
+        factory["products"] += v
+
+    tot = lambda k: sum(r[k] for r in by_asin.values())
+    return {"as_of": day.isoformat(),
+            "rates": rates, "units": int(tot("units")), "products": tot("products"),
+            "freight": tot("freight"), "duty": tot("duty"),
+            "shipments": ships, "earlier": e, "by_asin": by_asin, "factory": factory,
+            "projection": projection, "now": now, "basis": basis}

@@ -335,6 +335,9 @@ _NAV_PAGES = [
      "Create shipments and allocate cartons from available stock."),
     ("Finance", "cash-forecast", "Cash forecast", "account_balance_wallet",
      "Month-by-month cash flow, Amazon deposits, bank balances and planned income and expenses."),
+    ("Finance", "stock-value", "Stock value", "price_check",
+     "What the stock held is worth: products at supplier cost, plus freight and duty for "
+     "shipments whose freight / duty is paid. Today, or projected to a later day."),
     ("Finance", "amazon-pnl", "Amazon P&L", "receipt_long",
      "Profit and loss from Amazon settlement transactions: sales, refunds, fees, "
      "promotions and net received."),
@@ -4702,6 +4705,19 @@ div:has(#ship-list-nav-marker) ~ div button {
                     if st.button("📥 Mark as received", type="primary", key=f"ship_recv_{_ctx}"):
                         mark_received(_sid)
                         st.rerun()
+                # Freight / duty paid → Finance › Stock value counts them.
+                _was_f, _was_d = bool(sel_ship.get("freight_paid")), bool(sel_ship.get("duty_paid"))
+                _pc1, _pc2, _ = st.columns([2, 2, 6])
+                with _pc1:
+                    _now_f = st.checkbox("Freight paid", value=_was_f, key=f"ship_fp_{_ctx}_{_sid}")
+                with _pc2:
+                    _now_d = st.checkbox("Duty paid", value=_was_d, key=f"ship_dp_{_ctx}_{_sid}")
+                if (_now_f, _now_d) != (_was_f, _was_d):
+                    from db.stock_value import set_paid as _set_paid
+                    _set_paid(_sid, freight_paid=_now_f, duty_paid=_now_d)
+                    st.rerun()
+                st.caption(f"Freight and duty of the units still held count in "
+                           f"{_nav_where('stock-value')} once ticked.")
 
     with _ship_col_form:
         _ship_form(_sel_ship, _all_skus, _ship_counted)
@@ -9549,6 +9565,180 @@ if _page == "monthly-review":
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 6 — CASH FORECAST
 # ══════════════════════════════════════════════════════════════════════════════
+    # ── STOCK VALUE (products / freight / duty) ───────────────────────────────
+if _page == "stock-value":
+    from db import stock_value as _sv
+    import datetime as _sv_dt
+
+    _sv_today = _sv_dt.date.today()
+    _sv_rates = _sv.get_rates()
+    _svc1, _svc2, _svc3, _svc4 = st.columns(4)
+    with _svc1:
+        _sv_day = st.date_input(
+            "Value on", value=_sv_today, min_value=_sv_today, key="sv_day",
+            help="Today, or a later day to project to (for example the year end).")
+    with _svc2:
+        _sv_look = st.selectbox(
+            "Sales pace", [7, 14, 30], index=2, key="sv_look",
+            format_func=lambda d: f"Last {d} days",
+            help="Days not imported yet, and the days of a projection, sell at the "
+                 "average daily sales of these days.")
+    with _svc3:
+        _sv_fr = st.number_input(
+            "Freight per unit ($)", min_value=0.0, step=0.05, format="%.2f",
+            value=float(_sv_rates["freight_per_unit"]), key="sv_fr",
+            help="Counted on units whose shipment's freight is paid.")
+    with _svc4:
+        _sv_du = st.number_input(
+            "Duty (% of product value)", min_value=0.0, max_value=500.0, step=1.0,
+            format="%.1f", value=float(_sv_rates["duty_pct"]), key="sv_du",
+            help="Counted on the product value of units whose shipment's duty is paid.")
+    if (round(_sv_fr, 4), round(_sv_du, 4)) != (round(_sv_rates["freight_per_unit"], 4),
+                                               round(_sv_rates["duty_pct"], 4)):
+        _sv.set_rates(_sv_fr, _sv_du)
+
+    _svr = _sv.stock_value(as_of=_sv_day, lookback_days=int(_sv_look))
+    _sv_total = _svr["products"] + _svr["freight"] + _svr["duty"]
+    _svm1, _svm2, _svm3, _svm4 = st.columns(4)
+    _svm1.metric("Products (supplier cost)", f"${_svr['products']:,.0f}",
+                 help=f"{_svr['units']:,} units × unit cost")
+    _svm2.metric("Freight", f"${_svr['freight']:,.0f}")
+    _svm3.metric("Duty", f"${_svr['duty']:,.0f}")
+    _svm4.metric("Total", f"${_sv_total:,.0f}")
+
+    _sv_now = _svr["now"]
+    _sv_imp = ", ".join(f"{m} {d}" for m, d in sorted(_sv_now.get("imported_to", {}).items())
+                        if m in _sv_now.get("starts", {}))
+    st.caption(
+        f"**{_svr['units']:,} units held on {_svr['as_of']}**: the latest stock reports "
+        f"(FBA, AWD, 3PL; reserved units left out — they are mostly orders not shipped "
+        f"yet) plus shipments not in the reports yet, less what sold since each report's "
+        f"day" + (f" (orders imported to {_sv_imp})" if _sv_imp else "")
+        + f"; days not imported yet at the pace of the last {_sv_look} days. "
+        f"Unit cost as in the Cash forecast. Which shipment the units belong to: the "
+        f"newest shipments are taken as what is still held (oldest units sell first).")
+    _sv_proj = _svr.get("projection")
+    if _sv_proj:
+        st.info(
+            f"📈 Projection to {_sv_proj['to']}: {_sv_proj['sold']:,} units sell from today "
+            f"at the pace of the last {_sv_look} days."
+            + (f" {_sv_proj['short']:,} more would sell at that pace but have no stock — "
+               f"units of shipments not received yet don't sell before they land."
+               if _sv_proj["short"] else "")
+            + " A pace measured before a holiday peak overstates the days after it.")
+    if not (_svr["rates"]["freight_per_unit"] or _svr["rates"]["duty_pct"]):
+        st.warning("Set the freight per unit and the duty % above to see freight and duty.")
+    if _svr["basis"].get("freight_in_cost"):
+        st.warning("Some unit costs already include shipping or customs (Catalog › Products "
+                   "landed cost) — freight and duty here would count them twice for those.")
+    for _sv_st in _svr["basis"].get("stale", []):
+        st.caption(f"⚠️ {_sv_st['location']} (report of {_sv_st['date']}) is too old to "
+                   f"count: {_sv_st['units']:,} units left out. Upload a fresh report in "
+                   f"{_nav_where('stock-upload')}.")
+
+    # ── By shipment: paid flags ──
+    st.subheader("By shipment")
+    _sv_kind = {"received": "🟢 Received", "on_the_way": "🚢 On the way", "draft": "📝 Draft"}
+    _sv_ships = _svr["shipments"]
+    _sv_df = pd.DataFrame([{
+        "_id": s["id"],
+        "Shipment": s["name"],
+        "Status": _sv_kind.get(s["kind"], s["kind"]),
+        "Shipped": s["date"] if s["kind"] != "draft" else "",
+        "Units held": int(s["units"]),
+        "Products ($)": round(s["products"], 2),
+        "Freight paid": bool(s["freight_paid"]),
+        "Duty paid": bool(s["duty_paid"]),
+        "Freight ($)": round(s["freight"], 2),
+        "Duty ($)": round(s["duty"], 2),
+    } for s in _sv_ships])
+    if _sv_df.empty:
+        st.caption("No shipments yet.")
+    else:
+        _sv_key = "sv_paid_" + "".join(
+            f"{s['id']}{int(s['freight_paid'])}{int(s['duty_paid'])}" for s in _sv_ships)
+        _sv_ed = st.data_editor(
+            _sv_df, key=_sv_key, hide_index=True, use_container_width=True,
+            column_order=[c for c in _sv_df.columns if c != "_id"],
+            disabled=[c for c in _sv_df.columns if c not in ("Freight paid", "Duty paid")],
+            column_config={
+                "Units held": st.column_config.NumberColumn(format="%d"),
+                "Products ($)": st.column_config.NumberColumn(format="$%.2f"),
+                "Freight ($)": st.column_config.NumberColumn(format="$%.2f"),
+                "Duty ($)": st.column_config.NumberColumn(format="$%.2f"),
+                "Freight paid": st.column_config.CheckboxColumn(
+                    help="Tick when this shipment's freight is paid."),
+                "Duty paid": st.column_config.CheckboxColumn(
+                    help="Tick when this shipment's customs duty is paid."),
+            })
+        _sv_changed = False
+        for (_, _o), (_, _n) in zip(_sv_df.iterrows(), _sv_ed.iterrows()):
+            _f = bool(_n["Freight paid"]) if bool(_n["Freight paid"]) != bool(_o["Freight paid"]) else None
+            _d = bool(_n["Duty paid"]) if bool(_n["Duty paid"]) != bool(_o["Duty paid"]) else None
+            if _f is not None or _d is not None:
+                _sv.set_paid(int(_o["_id"]), freight_paid=_f, duty_paid=_d)
+                _sv_changed = True
+        if _sv_changed:
+            st.rerun()
+    _sv_e = _svr["earlier"]
+    if _sv_e["units"]:
+        st.caption(
+            f"Plus **stock from before the shipments listed**: {_sv_e['units']:,} units, "
+            f"${_sv_e['products']:,.2f} products, ${_sv_e['freight']:,.2f} freight, "
+            f"${_sv_e['duty']:,.2f} duty — counted as freight and duty paid.")
+    _sv_f = _svr["factory"]
+    if _sv_f["units"]:
+        st.caption(
+            f"🏭 **Not counted above — at the factory** (productions not in any shipment, "
+            f"{_nav_where('ready-to-ship')}): {_sv_f['units']:,} units, "
+            f"${_sv_f['products']:,.2f} at supplier cost. Not shipped: no freight or duty yet.")
+
+    # ── By product ──
+    st.subheader("By product")
+    _sv_conn = get_conn()
+    _sv_names = {r[0]: (r[1] or "", r[2] or "") for r in _sv_conn.execute(
+        "SELECT UPPER(asin), MAX(sku), MAX(name) FROM products_catalog "
+        "WHERE COALESCE(asin, '') <> '' GROUP BY UPPER(asin)").fetchall()}
+    _sv_conn.close()
+    _sv_pdf = pd.DataFrame([{
+        "ASIN": a,
+        "SKU": _sv_names.get(a, ("", ""))[0],
+        "Product": _sv_names.get(a, ("", ""))[1],
+        "Units": int(r["units"]),
+        "Unit cost ($)": round(r["unit_cost"], 4),
+        "Products ($)": round(r["products"], 2),
+        "Freight ($)": round(r["freight"], 2),
+        "Duty ($)": round(r["duty"], 2),
+        "Total ($)": round(r["products"] + r["freight"] + r["duty"], 2),
+    } for a, r in _svr["by_asin"].items() if r["units"] > 0])
+    if _sv_pdf.empty:
+        st.caption("No stock held.")
+    else:
+        _sv_pdf = _sv_pdf.sort_values("Total ($)", ascending=False)
+        st.dataframe(_sv_pdf, hide_index=True, use_container_width=True, column_config={
+            "Units": st.column_config.NumberColumn(format="%d"),
+            "Unit cost ($)": st.column_config.NumberColumn(format="$%.4f"),
+            "Products ($)": st.column_config.NumberColumn(format="$%.2f"),
+            "Freight ($)": st.column_config.NumberColumn(format="$%.2f"),
+            "Duty ($)": st.column_config.NumberColumn(format="$%.2f"),
+            "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
+        })
+        st.download_button("⬇️ Download CSV", _sv_pdf.to_csv(index=False).encode("utf-8"),
+                           file_name=f"stock_value_{_svr['as_of']}.csv", mime="text/csv",
+                           key="sv_csv")
+    if _sv_f["by_sku"]:
+        with st.expander(f"🏭 At the factory — {len(_sv_f['by_sku'])} products"):
+            st.dataframe(pd.DataFrame([{
+                "SKU": r["sku"], "Product": r["name"], "Units": r["units"],
+                "Unit cost ($)": round(r["unit_cost"], 4), "Products ($)": round(r["products"], 2),
+            } for r in _sv_f["by_sku"]]), hide_index=True, use_container_width=True,
+                column_config={
+                    "Units": st.column_config.NumberColumn(format="%d"),
+                    "Unit cost ($)": st.column_config.NumberColumn(format="$%.4f"),
+                    "Products ($)": st.column_config.NumberColumn(format="$%.2f"),
+                })
+
+
 if _page == "cash-forecast":
     from db.cashflow_module import (
         init_cashflow_tables, get_accounts, update_account_balance,

@@ -229,7 +229,7 @@ def get_upcoming_occasions(regions: list, horizon_days: int = 210,
 
 
 # ── Stock + sales for the runway ────────────────────────────────────────────────
-def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
+def stock_now(basis: dict, lookback_days: int = 30, conn=None, today=None) -> dict:
     """The reports' stock (basis = get_inventory_value_basis) brought up to
     today, the way the Cash forecast takes sales off it:
 
@@ -253,6 +253,9 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
     orders are imported to (so one late file only stales its own share), other
     channels over the days before the latest of those (today if none).
 
+    today: the day to bring the stock to (default today); a later day is a
+    projection — the days after the last imported one at the recent pace.
+
     Returns {onhand, drafts, daily} by ASIN, plus starts / imported_to /
     est_days (days estimated, by marketplace) / left_out / no_orders (counted
     marketplaces with no orders imported) / ca_from_us (the day Canada orders
@@ -262,7 +265,7 @@ def stock_now(basis: dict, lookback_days: int = 30, conn=None) -> dict:
                                   copy_sales_from_us, sales_key, sales_market, CA_FROM_US)
     own = conn is None
     conn = conn or get_conn()
-    today = _dt.date.today()
+    today = today or _dt.date.today()
     try:
         # Canada orders of copies of US stock: under CA_FROM_US, from FBA US's date
         starts, left_out = sales_starts(basis, today)
