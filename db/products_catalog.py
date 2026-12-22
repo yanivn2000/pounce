@@ -417,12 +417,22 @@ def sync_product_to_costs(product_id: int):
 
 def import_items_csv(file_obj) -> tuple[int, list[str]]:
     """
-    Import items from CSV. Matches existing items by name (case-insensitive) and
-    updates them; inserts new rows otherwise.
+    Import items from CSV: update the matching item, insert a new one otherwise.
+
+    Matching: a row with a part_id matches only that part_id (not found → a new
+    item). A row without one matches by name (case-insensitive) — only when
+    exactly one item has that name: with several (most parts are called
+    'Ceramic Mug') the row is skipped with a warning rather than updating
+    whichever came first.
+
+    Updating: an empty cell (or a column the file doesn't have) keeps what the
+    item has — a blank cost never wipes a cost to 0, nor a missing supplier
+    the item's supplier. A new item gets 0 costs, type 'other' and USD.
 
     Expected columns (case-insensitive, spaces→underscores):
-      name*, item_type*, supplier_name, manufacturer_cost, service_cost,
-      net_width_cm, hst_code_na, hst_code_uk, upc, currency, notes
+      name*, part_id, item_type, supplier_name, manufacturer_cost, service_cost,
+      net_weight_grams (or net_width_cm), hst_code_na (or hst_code),
+      hst_code_uk, currency, notes
     (* required)
     Returns (rows_imported, warnings).
     """
@@ -456,66 +466,86 @@ def import_items_csv(file_obj) -> tuple[int, list[str]]:
 
     for _, row in df.iterrows():
         name = str(row.get("name", "")).strip()
-        if not name:
+        if not name or name.lower() == "nan":
             continue
-        item_type = str(row.get("item_type", "other")).strip() or "other"
 
-        # Resolve supplier — must exist in the closed list
-        sup_id = None
-        sup_name_raw = str(row.get("supplier_name", "")).strip()
-        if sup_name_raw and sup_name_raw.lower() != "nan":
-            key = sup_name_raw.strip().lower()
-            if key in sup_map:
-                sup_id = sup_map[key]
-            else:
-                warnings.append(
-                    f"Row '{name}': supplier '{sup_name_raw}' not found. "
-                    f"Valid names: {', '.join(valid_supplier_names)}. Item saved without supplier."
-                )
-
-        def _f(col, default=0.0):
+        def _f(col):
+            """A number, or None when the cell is empty / not a number."""
+            v = row.get(col)
+            if v is None or str(v).strip() in ("", "nan"):
+                return None
             try:
-                v = row.get(col)
-                return float(v) if v and str(v).strip() not in ("", "nan") else default
-            except Exception:
-                return default
+                return float(v)
+            except (TypeError, ValueError):
+                warnings.append(f"Row '{name}': {col} '{v}' is not a number — left as it was.")
+                return None
 
         def _s(col):
             v = str(row.get(col, "")).strip()
             return v if v and v != "nan" else None
 
-        data = {
+        # Resolve supplier — must exist in the closed list
+        sup_id = None
+        sup_name_raw = _s("supplier_name")
+        if sup_name_raw:
+            key = sup_name_raw.lower()
+            if key in sup_map:
+                sup_id = sup_map[key]
+            else:
+                warnings.append(
+                    f"Row '{name}': supplier '{sup_name_raw}' not found. "
+                    f"Valid names: {', '.join(valid_supplier_names)}. Supplier not changed."
+                )
+
+        weight = _f("net_weight_grams")
+        if not weight:
+            weight = _f("net_width_cm") or None
+        # None = the cell was empty: keep the item's value (or the default for a new one)
+        given = {
             "part_id":           _s("part_id"),
             "name":              name,
-            "item_type":         item_type,
+            "item_type":         _s("item_type"),
             "supplier_id":       sup_id,
             "manufacturer_cost": _f("manufacturer_cost"),
             "service_cost":      _f("service_cost"),
-            "net_weight_grams":  _f("net_weight_grams") or _f("net_width_cm") or None,
+            "net_weight_grams":  weight,
             "hst_code_na":       _s("hst_code_na") or _s("hst_code"),
             "hst_code_uk":       _s("hst_code_uk"),
-            "currency":          _s("currency") or "USD",
+            "currency":          _s("currency"),
             "notes":             _s("notes"),
         }
 
         try:
-            # Lookup strategy:
-            # • If part_id is provided → match ONLY by part_id. If not found, INSERT
-            #   a new row (do NOT fall back to name — different part_ids are different
-            #   items even if they share a name).
-            # • If part_id is absent → fall back to name for backward compatibility.
-            part_id_val = data.get("part_id")
-            existing = None
+            # Lookup: part_id only when given (not found → a new item — different
+            # part_ids are different items even if they share a name); else the
+            # name, and only if exactly one item has it.
+            part_id_val = given["part_id"]
             if part_id_val:
-                existing = conn.execute(
-                    "SELECT id FROM items WHERE part_id=?", (part_id_val,)
-                ).fetchone()
+                found = conn.execute(
+                    "SELECT * FROM items WHERE part_id=?", (part_id_val,)
+                ).fetchall()
             else:
-                existing = conn.execute(
-                    "SELECT id FROM items WHERE LOWER(name)=LOWER(?)", (name,)
-                ).fetchone()
-            item_id = existing[0] if existing else None
-            upsert_item(data, item_id=item_id)
+                found = conn.execute(
+                    "SELECT * FROM items WHERE LOWER(TRIM(name))=LOWER(?)", (name,)
+                ).fetchall()
+                if len(found) > 1:
+                    warnings.append(
+                        f"Row '{name}' skipped: {len(found)} components have this name — "
+                        f"add its part_id to say which one."
+                    )
+                    continue
+            existing = dict(found[0]) if found else None
+
+            if existing:
+                data = {k: (v if v is not None else existing.get(k)) for k, v in given.items()}
+                data["name"] = name
+            else:
+                data = dict(given)
+                data["item_type"] = data["item_type"] or "other"
+                data["currency"] = data["currency"] or "USD"
+                data["manufacturer_cost"] = data["manufacturer_cost"] or 0.0
+                data["service_cost"] = data["service_cost"] or 0.0
+            upsert_item(data, item_id=existing["id"] if existing else None)
             imported += 1
         except Exception as e:
             warnings.append(f"Row '{name}' skipped: {e}")

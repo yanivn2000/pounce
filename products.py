@@ -228,16 +228,17 @@ def get_ads_cost_map() -> dict:
     {ASIN (upper): {product_cost, shipping_cost, customs_cost, fba_fee,
     landed_cost, is_new_product}}.
 
-    landed_cost is the app-wide unit cost the stock value uses
+    product_cost is the app-wide unit cost the stock value uses
     (db.productions.get_unified_unit_cost_map: a product cost set in
     product_costs, else the BOM from part_id_1 / part_id_2, else Sellerboard
-    COGS; plus any shipping / customs set there). fba_fee and is_new_product
-    come from the catalog. An ASIN with a unit cost but no catalog row
-    (Sellerboard only) is in the map with no FBA fee.
+    COGS). landed_cost adds the shipping / customs set in product_costs — here
+    only: the unit cost leaves them out, as the stock value counts freight and
+    duty per shipment. fba_fee and is_new_product come from the catalog. An
+    ASIN with a unit cost but no catalog row (Sellerboard only) is in the map
+    with no FBA fee.
 
     The parts always add up to landed_cost: shipping / customs count only when
-    there is a unit cost (the unified map never prices freight alone), and
-    product_cost is the rest.
+    there is a unit cost (freight alone is never a cost).
     """
     from db.productions import get_unified_unit_cost_map
     catalog = {str(a).strip().upper(): e for a, e in get_cost_map_db().items()}
@@ -248,17 +249,17 @@ def get_ads_cost_map() -> dict:
         if not asin:
             continue
         e = catalog.get(asin, {})
-        landed = max(unit.get(asin, 0.0), 0.0)
-        if not e and not landed:
+        pc = max(unit.get(asin, 0.0), 0.0)
+        if not e and not pc:
             continue                    # a zero Sellerboard cost, nothing else
-        sc =float(e.get("shipping_cost") or 0) if landed else 0.0
-        cc = float(e.get("customs_cost") or 0) if landed else 0.0
+        sc = float(e.get("shipping_cost") or 0) if pc else 0.0
+        cc = float(e.get("customs_cost") or 0) if pc else 0.0
         result[asin] = {
-            "product_cost":   max(landed - sc - cc, 0.0),
+            "product_cost":   pc,
             "shipping_cost":  sc,
             "customs_cost":   cc,
             "fba_fee":        float(e.get("fba_fee") or 0),
-            "landed_cost":    landed,
+            "landed_cost":    pc + sc + cc,
             "is_new_product": bool(e.get("is_new_product", False)),
         }
     return result

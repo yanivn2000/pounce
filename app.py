@@ -1865,7 +1865,7 @@ if _page in ("stock", "stock-upload", "production-stock", "fx-rates"):
             _asin_img_map  = get_asin_image_map()
             _overview["Image"] = _overview["asin"].str.upper().map(_asin_img_map).fillna("")
 
-            # Value $: app-wide unified per-ASIN cost (BOM + landed override +
+            # Value $: app-wide unified per-ASIN cost (BOM + product-cost override +
             # Sellerboard fallback). Same map the Cash Flow inventory value uses,
             # so both views price stock identically.
             _unit_cost_map = dict(get_unified_unit_cost_map())

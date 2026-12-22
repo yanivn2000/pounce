@@ -74,8 +74,10 @@ class ValueNow(Orders):
 
 
 class FreightInCost(unittest.TestCase):
-    """Shipping/customs set in product_costs add to the product cost; with no
-    product cost there, to the BOM / Sellerboard cost — never freight alone."""
+    """The unit cost is the supplier's price only: shipping / customs set in
+    product_costs never enter it (the stock value adds freight and duty per
+    shipment, so they would count twice); a product cost set there replaces
+    the BOM."""
 
     def cost_map(self, costs, bom):
         with mock.patch.object(prod, "get_asin_cost_map", return_value=bom), \
@@ -89,13 +91,13 @@ class FreightInCost(unittest.TestCase):
         return {"product_cost": pc, "shipping_cost": sc, "customs_cost": cc,
                 "landed_cost": pc + sc + cc}
 
-    def test_freight_adds_to_the_bom(self):
+    def test_freight_stays_out_of_the_bom(self):
         m = self.cost_map({"A1": self.entry(sc=0.5, cc=0.25)}, {"A1": 2.0})
-        self.assertAlmostEqual(m["A1"], 2.75)
+        self.assertAlmostEqual(m["A1"], 2.0)
 
-    def test_product_cost_replaces_the_bom(self):
+    def test_product_cost_replaces_the_bom_without_freight(self):
         m = self.cost_map({"A1": self.entry(pc=3.0, sc=0.5)}, {"A1": 2.0})
-        self.assertAlmostEqual(m["A1"], 3.5)
+        self.assertAlmostEqual(m["A1"], 3.0)
 
     def test_freight_alone_is_not_a_cost(self):
         m = self.cost_map({"A9": self.entry(sc=0.5)}, {"A1": 2.0})

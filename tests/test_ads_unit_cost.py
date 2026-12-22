@@ -134,9 +134,12 @@ class AdsCostMap(Base):
         m = products.get_ads_cost_map()
         self.assertEqual(set(m), {A1, A2, A4})
         for a, e in m.items():
-            self.assertAlmostEqual(e["landed_cost"], unit[a])
+            self.assertAlmostEqual(e["product_cost"], unit[a])
             self.assertAlmostEqual(e["product_cost"] + e["shipping_cost"] + e["customs_cost"],
                                    e["landed_cost"])
+        # the shipping set on A1 is in the Ads landed cost, not in the unit cost
+        self.assertAlmostEqual(unit[A1], 4.0)
+        self.assertAlmostEqual(m[A1]["landed_cost"], 4.25)
 
 
 class BreakEven(Base):

@@ -532,9 +532,12 @@ def _unified_unit_cost_map_cached(fp: tuple) -> dict[str, float]:
          so an ASIN with no BOM is still valued and never silently dropped.
       2. BOM cost (manufacturer + service) from ``get_asin_cost_map()`` — the
          user's own maintained production cost (the Packing List Prod/Svc price).
-      3. ``product_costs`` — a product cost set there replaces the above; its
-         shipping + customs are added (to the BOM / Sellerboard cost when it
-         sets no product cost: freight alone is never the unit cost).
+      3. ``product_costs`` — a product cost set there replaces the above.
+
+    The supplier's price only. Shipping / customs set in product_costs are NOT
+    added: the stock value counts freight and duty on their own, per shipment
+    (db/stock_value.py), so a unit cost carrying them would count them twice.
+    A view that wants a landed cost adds them itself (products.get_ads_cost_map).
     """
     m: dict[str, float] = {}
 
@@ -553,17 +556,14 @@ def _unified_unit_cost_map_cached(fp: tuple) -> dict[str, float]:
         if cost:
             m[str(asin).upper()] = float(cost)
 
-    # 3) product_costs landed_cost — highest priority override
+    # 3) product_costs product cost — highest priority override (its shipping /
+    #    customs stay out: see the docstring)
     try:
         from products import get_cost_map_db
         for asin, entry in get_cost_map_db().items():
-            a = str(asin).upper()
             pc = float(entry.get("product_cost") or 0)
-            extra = float(entry.get("shipping_cost") or 0) + float(entry.get("customs_cost") or 0)
             if pc:
-                m[a] = pc + extra
-            elif extra and m.get(a):
-                m[a] += extra
+                m[str(asin).upper()] = pc
     except Exception:
         pass
 

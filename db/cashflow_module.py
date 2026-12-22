@@ -708,8 +708,8 @@ def build_forecast(conn, months_ahead: int, usd_nis: float,
 
 # ── Inventory Value Forecast ──────────────────────────────────────────────────
 # Stock is priced with the app-wide unified unit cost (get_unified_unit_cost_map:
-# BOM manufacturer + service cost, a Products landed-cost override where set,
-# Sellerboard COGS where there is neither).
+# BOM manufacturer + service cost, a product cost set in Products where set,
+# Sellerboard COGS where there is neither — the supplier's price, no freight).
 
 # Amazon's own inventory reports (one file each; AWD_CN rides in the AWD file
 # and gets no vote). The date most of them share — the earlier on a tie, as a
