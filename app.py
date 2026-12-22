@@ -9759,8 +9759,10 @@ if _page == "stock-value":
                 _ak = f"sv_{_which}_actual_{_s['id']}"
                 _av = _s[f"{_which}_actual"]
                 st.session_state[_ak] = None if _av is None else float(_av)
+                # value=None: the box can be emptied (None = back to the rate); without
+                # it an emptied box comes back as 0.0 and would save a $0 bill.
                 _acol.number_input(
-                    f"{_lbl}, actual ($) — {_s['name']}", min_value=0.0, step=100.0,
+                    f"{_lbl}, actual ($) — {_s['name']}", value=None, min_value=0.0, step=100.0,
                     format="%.2f", key=_ak, label_visibility="collapsed",
                     placeholder="rate", on_change=_sv_actual, args=(_s["id"], _which, _ak))
             _c[8].markdown(f"${_s['freight'] + _s['duty']:,.2f}" if _s["units"] else "—",
