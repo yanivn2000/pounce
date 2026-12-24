@@ -5,6 +5,22 @@ db/products_catalog.py — Suppliers, Items, Products Catalog, and cost calculat
 from .database import get_conn
 
 
+def gtin14(code) -> str:
+    """The product's GTIN as the 14 digits Walmart WFS (and GS1) expect.
+
+    A UPC-A (12 digits), EAN-13 (13), GTIN-8 or GTIN-14 is left-padded with
+    zeros to 14; separators are dropped. Returns "" when the code is empty, has
+    another length, or fails its check digit — so a wrong number is never sent
+    as if it were one (an EAN-13 used to come out as 15 digits).
+    """
+    digits = "".join(ch for ch in str(code or "") if ch.isdigit())
+    if len(digits) not in (8, 12, 13, 14):
+        return ""
+    g = digits.zfill(14)
+    total = sum(int(d) * (3 if i % 2 == 0 else 1) for i, d in enumerate(g[:13]))
+    return g if (10 - total % 10) % 10 == int(g[13]) else ""
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # SUPPLIERS
 # ══════════════════════════════════════════════════════════════════════════════

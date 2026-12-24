@@ -69,7 +69,7 @@ from db.products_catalog import (
     get_suppliers, upsert_supplier, delete_supplier,
     get_items, upsert_item, delete_item,
     get_products_catalog, upsert_product_catalog, delete_product_catalog, delete_all_products_catalog,
-    calc_product_cost,
+    calc_product_cost, gtin14,
     import_items_csv, import_products_catalog_csv, plan_catalog_save,
 )
 from db.productions import (
@@ -4584,6 +4584,7 @@ div:has(#ship-list-nav-marker) ~ div button {
                 _ws = _wb.active
                 _ws.append(_WFS_HEADERS)
 
+                _bad_gtin = []
                 for _lr in _export_lines:
                     _lsku = (_lr.get("sku") or "").strip()
                     _lnc  = int(_lr.get("num_cartons") or 0)
@@ -4591,8 +4592,9 @@ div:has(#ship-list-nav-marker) ~ div button {
                         continue
                     _inf  = sku_info.get(_lsku, {})
                     _cu   = int(_inf.get("carton_units") or 0)
-                    _upc  = str(_inf.get("upc") or "").strip()
-                    _product_id = f"00{_upc}" if _upc else ""
+                    _product_id = gtin14(_inf.get("upc"))
+                    if not _product_id:
+                        _bad_gtin.append(_lsku)
                     _ws.append([
                         "GTIN",
                         _product_id,
@@ -4620,6 +4622,13 @@ div:has(#ship-list-nav-marker) ~ div button {
                     key=f"ship_wfs_{_ctx}",
                     use_container_width=True,
                 )
+                if _bad_gtin:
+                    st.warning(
+                        "No valid UPC/GTIN in the catalog for "
+                        + ", ".join(_bad_gtin)
+                        + " — its Product ID cell is empty. Fix the UPC in "
+                        "Catalog before uploading to Walmart."
+                    )
 
             # ── Buttons ───────────────────────────────────────────────────────
             if not _locked:
